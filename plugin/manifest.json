@@ -1,0 +1,10 @@
+{
+  "id": "novel-forge",
+  "name": "NovelForge",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Local AI writing assistant vertical slice for Chinese web novel drafting.",
+  "author": "NovelForge",
+  "authorUrl": "",
+  "isDesktopOnly": true
+}

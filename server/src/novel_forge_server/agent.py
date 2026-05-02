@@ -1,0 +1,210 @@
+import json
+from uuid import uuid4
+
+from pydantic import ValidationError
+
+from .schemas import AgentChatRequest, AgentChatResponse, AgentFileAction
+
+
+AGENT_SYSTEM_PROMPT = """你是 NovelForge 的本地写作 Agent，运行在 Obsidian 插件中。
+你要像 Claude Code 一样和作者对话：理解请求，说明你打算做什么，并返回需要用户授权的文件操作。
+
+硬性规则：
+- 你不能声称已经修改、创建或删除文件。你只能提出 actions，由 Obsidian 插件在用户授权后执行。
+- 用户可以用 @文件路径 指定要读取的文件；这些文件会出现在“本轮新增或更新的已读文件内容”中。
+- 修改文件时优先使用最小范围修改，只返回需要替换的 old_text 和 new_text。
+- old_text 必须逐字来自用户提供的文件内容；如果找不到可靠片段，就不要生成 modify_file action，而是在 assistant_message 中说明需要更多上下文。
+- 新建文件使用 create_file；新建文件夹使用 create_folder；删除文件使用 delete_file，并把 risk 设为 high。
+- 如果用户要求生成章节、长文、设定文件等，正文全文只能放在 create_file.content 或 modify_file.new_text 中。
+- assistant_message 必须简短，只说明计划和需要授权的文件操作；不要在 assistant_message 里重复正文全文。
+- 返回内容必须是完整可解析 JSON。宁可生成较短章节，也不要输出半截 JSON。
+- 不要输出 Markdown 代码块。
+- 只输出 JSON 对象，不要输出 JSON 之外的文字。
+
+JSON 格式：
+{
+  "assistant_message": "给用户看的中文回复",
+  "actions": [
+    {
+      "type": "modify_file | create_file | create_folder | delete_file",
+      "target_path": "相对 vault 的路径",
+      "summary": "一句话说明",
+      "risk": "low | medium | high",
+      "old_text": "仅 modify_file 必填",
+      "new_text": "仅 modify_file 必填",
+      "content": "仅 create_file 必填"
+    }
+  ],
+  "warnings": []
+}
+"""
+
+
+def build_agent_messages(request: AgentChatRequest) -> list[dict[str, str]]:
+    visible_files = "\n".join(f"- {path}" for path in request.vault_files[:200]) or "(未提供)"
+    chat_history = "\n".join(
+        f"{message.role}: {message.content}" for message in request.messages[-12:]
+    )
+    context_files = _format_context_files(request)
+    known_context_files = "\n".join(
+        f"- {item.path} ({item.content_hash})" for item in request.known_context_files
+    ) or "(无)"
+    content = f"""当前 Obsidian vault 文件列表：
+{visible_files}
+
+当前文件：{request.current_file or "(无)"}
+当前文件 SHA-256：{request.active_file_hash or "(未提供)"}
+
+本轮新增或更新的已读文件内容：
+{context_files}
+
+本会话已读但本轮未重复发送全文的文件：
+{known_context_files}
+
+当前选区：
+{request.selection or "(无)"}
+
+光标附近正文：
+{request.nearby_text or "(未提供)"}
+
+最近对话：
+{chat_history or "(无)"}
+
+请根据最后一条 user 消息回复，并在需要改文件时返回 actions。"""
+    return [
+        {"role": "system", "content": AGENT_SYSTEM_PROMPT},
+        {"role": "user", "content": content},
+    ]
+
+
+def context_hash_for_path(request: AgentChatRequest, target_path: str) -> str | None:
+    if target_path == request.current_file and request.active_file_hash:
+        return request.active_file_hash
+    for context_file in request.context_files:
+        if context_file.path == target_path:
+            return context_file.content_hash
+    for context_file in request.known_context_files:
+        if context_file.path == target_path:
+            return context_file.content_hash
+    return None
+
+
+def parse_agent_response(
+    request: AgentChatRequest,
+    raw_text: str,
+    *,
+    token_usage: dict,
+    trace_id: str,
+) -> AgentChatResponse:
+    warnings: list[str] = []
+    payload = _load_json_object(raw_text)
+    if payload is None:
+        return AgentChatResponse(
+            status="partial_success",
+            conversation_id=request.conversation_id or str(uuid4()),
+            assistant_message=raw_text.strip() or "模型没有返回可显示内容。",
+            actions=[],
+            warnings=["Agent response was not valid JSON; no file actions were produced."],
+            trace_id=trace_id,
+            token_usage=_token_usage_from_dict(token_usage),
+        )
+
+    assistant_message = str(payload.get("assistant_message") or "").strip()
+    if not assistant_message:
+        assistant_message = "我整理好了一个操作计划，请查看并决定是否授权。"
+
+    parsed_actions: list[AgentFileAction] = []
+    for raw_action in payload.get("actions") or []:
+        if not isinstance(raw_action, dict):
+            warnings.append("Skipped a non-object action.")
+            continue
+        normalized = {
+            **raw_action,
+            "action_id": str(raw_action.get("action_id") or uuid4()),
+            "summary": str(raw_action.get("summary") or raw_action.get("type") or "文件操作"),
+        }
+        if normalized.get("type") in {"modify_file", "delete_file"} and not normalized.get("base_content_hash"):
+            normalized["base_content_hash"] = context_hash_for_path(request, str(normalized.get("target_path") or ""))
+        if normalized.get("type") == "delete_file":
+            normalized["risk"] = "high"
+        try:
+            parsed_actions.append(AgentFileAction.model_validate(normalized))
+        except ValidationError as exc:
+            warnings.append(f"Skipped invalid action: {exc.errors()[0]['msg']}")
+
+    raw_warnings = payload.get("warnings") or []
+    warnings.extend(str(warning) for warning in raw_warnings if warning)
+
+    return AgentChatResponse(
+        status="success",
+        conversation_id=request.conversation_id or str(uuid4()),
+        assistant_message=assistant_message,
+        actions=parsed_actions,
+        warnings=warnings,
+        trace_id=trace_id,
+        token_usage=_token_usage_from_dict(token_usage),
+    )
+
+
+def _load_json_object(raw_text: str) -> dict | None:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            payload = json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _format_context_files(request: AgentChatRequest) -> str:
+    context_files = list(request.context_files)
+    if request.active_file_content and request.current_file:
+        already_included = any(context_file.path == request.current_file for context_file in context_files)
+        if not already_included:
+            from .schemas import AgentContextFile
+
+            context_files.append(
+                AgentContextFile(
+                    path=request.current_file,
+                    content=request.active_file_content,
+                    content_hash=request.active_file_hash or "",
+                    reason="active",
+                )
+            )
+
+    if not context_files:
+        return "(本轮未新增读取文件)"
+
+    blocks: list[str] = []
+    for context_file in context_files:
+        blocks.append(
+            "\n".join(
+                [
+                    f"--- file: {context_file.path}",
+                    f"reason: {context_file.reason}",
+                    f"sha256: {context_file.content_hash}",
+                    context_file.content or "(未提供内容)",
+                    "--- end file",
+                ]
+            )
+        )
+    return "\n\n".join(blocks)
+
+
+def _token_usage_from_dict(token_usage: dict):
+    from .schemas import TokenUsage
+
+    return TokenUsage(
+        prompt_tokens=token_usage.get("prompt_tokens"),
+        completion_tokens=token_usage.get("completion_tokens"),
+        total_tokens=token_usage.get("total_tokens"),
+        raw=token_usage,
+    )

@@ -1,0 +1,521 @@
+.novel-forge-preview {
+  width: 100%;
+  min-height: 240px;
+  resize: vertical;
+}
+
+.novel-forge-warning {
+  color: var(--text-warning);
+}
+
+.novel-forge-chat-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 300px;
+  overflow: hidden;
+  color: var(--text-normal);
+  background: var(--background-primary);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.novel-forge-shell-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+}
+
+.novel-forge-shell-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.novel-forge-shell-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  border-radius: 6px;
+  color: var(--text-accent);
+  background: var(--background-secondary);
+}
+
+.novel-forge-shell-logo svg {
+  width: 17px;
+  height: 17px;
+}
+
+.novel-forge-shell-title h3 {
+  margin: 0;
+  overflow: hidden;
+  font-size: 15px;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-forge-shell-subtitle {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-forge-shell-actions .setting-item {
+  padding: 0;
+  border: 0;
+}
+
+.novel-forge-shell-actions .setting-item-info {
+  display: none;
+}
+
+.novel-forge-messages-wrapper {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.novel-forge-messages {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  padding: 14px 12px;
+}
+
+.novel-forge-messages-focusable:focus {
+  outline: none;
+}
+
+.novel-forge-welcome {
+  display: flex;
+  flex: 1;
+  min-height: 220px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  text-align: center;
+}
+
+.novel-forge-welcome-greeting {
+  color: var(--text-normal);
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 28px;
+  font-weight: 400;
+}
+
+.novel-forge-welcome-subtitle {
+  max-width: 360px;
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.novel-forge-message {
+  max-width: 100%;
+  word-wrap: break-word;
+}
+
+.novel-forge-message-user {
+  align-self: flex-end;
+  width: fit-content;
+  max-width: 92%;
+  padding: 9px 12px;
+  border-radius: 8px 8px 4px 8px;
+  background: var(--background-secondary);
+}
+
+.novel-forge-message-assistant {
+  align-self: stretch;
+  width: 100%;
+}
+
+.novel-forge-message-role {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 5px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.novel-forge-message-time {
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.novel-forge-message-content {
+  line-height: 1.55;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.novel-forge-text-block {
+  white-space: pre-wrap;
+}
+
+.novel-forge-thinking {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.novel-forge-notice-block {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 0;
+  color: var(--text-warning);
+  font-size: 12px;
+}
+
+.novel-forge-notice-block svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+}
+
+.novel-forge-write-edit-block {
+  margin: 10px 0;
+  padding: 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-secondary);
+  overflow: hidden;
+}
+
+.novel-forge-write-edit-block.risk-high {
+  border-color: rgba(255, 80, 80, 0.45);
+}
+
+.novel-forge-write-edit-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.novel-forge-write-edit-icon {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  color: var(--text-accent);
+}
+
+.novel-forge-write-edit-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.novel-forge-write-edit-name {
+  flex: 0 0 auto;
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+  font-size: 12px;
+}
+
+.novel-forge-write-edit-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-forge-write-edit-stats {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: 11px;
+}
+
+.novel-forge-risk {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--background-modifier-border);
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
+.novel-forge-risk-high {
+  color: var(--text-error);
+}
+
+.novel-forge-risk-medium {
+  color: var(--text-warning);
+}
+
+.novel-forge-risk-low {
+  color: var(--text-success);
+}
+
+.novel-forge-action-path {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: 12px;
+}
+
+.novel-forge-action-path svg {
+  width: 14px;
+  height: 14px;
+}
+
+.novel-forge-write-edit-diff,
+.novel-forge-diff {
+  max-height: 320px;
+  overflow: auto;
+  margin-top: 8px;
+  border-radius: 6px;
+  background: var(--background-primary);
+  font-family: var(--font-monospace);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.novel-forge-diff-line {
+  display: flex;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.novel-forge-diff-prefix {
+  width: 18px;
+  flex: 0 0 18px;
+  color: var(--text-muted);
+  text-align: center;
+  user-select: none;
+}
+
+.novel-forge-diff-text {
+  flex: 1;
+  min-width: 0;
+  padding-right: 8px;
+}
+
+.novel-forge-diff-insert,
+.novel-forge-diff-added {
+  background: rgba(80, 200, 80, 0.18);
+  color: var(--text-normal);
+}
+
+.novel-forge-diff-insert .novel-forge-diff-prefix {
+  color: var(--color-green);
+}
+
+.novel-forge-diff-delete,
+.novel-forge-diff-removed {
+  background: rgba(255, 80, 80, 0.18);
+  color: var(--text-normal);
+}
+
+.novel-forge-diff-delete .novel-forge-diff-prefix {
+  color: var(--color-red);
+}
+
+.novel-forge-action-status {
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.novel-forge-action-status.is-success {
+  color: var(--text-success);
+}
+
+.novel-forge-action-status.is-error {
+  color: var(--text-error);
+}
+
+.novel-forge-action-controls .setting-item {
+  padding: 8px 0 0;
+  border: 0;
+}
+
+.novel-forge-action-controls .setting-item-info {
+  display: none;
+}
+
+.novel-forge-response-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.novel-forge-response-footer span {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--background-secondary);
+}
+
+.novel-forge-composer {
+  position: relative;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+}
+
+.novel-forge-context-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.novel-forge-context-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  gap: 5px;
+  padding: 2px 7px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  background: var(--background-secondary);
+  font-size: 11px;
+}
+
+.novel-forge-context-chip span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-forge-context-chip svg {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 13px;
+}
+
+.novel-forge-input-wrapper {
+  position: relative;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-secondary);
+}
+
+.novel-forge-input-wrapper textarea {
+  display: block;
+  width: 100%;
+  min-height: 72px;
+  max-height: 180px;
+  resize: none;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.novel-forge-input-wrapper textarea:focus {
+  box-shadow: none;
+}
+
+.novel-forge-input-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.novel-forge-input-hint {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.novel-forge-send-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+}
+
+.novel-forge-send-button.is-disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.novel-forge-mention-suggest {
+  display: none;
+  max-height: 220px;
+  overflow-y: auto;
+  margin: 6px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  background: var(--background-primary);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+
+.novel-forge-mention-suggest.is-visible {
+  display: block;
+}
+
+.novel-forge-mention-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  cursor: pointer;
+}
+
+.novel-forge-mention-item:hover,
+.novel-forge-mention-item.is-selected {
+  background: var(--background-modifier-hover);
+}
+
+.novel-forge-mention-icon {
+  display: inline-flex;
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+  color: var(--text-muted);
+}
+
+.novel-forge-mention-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.novel-forge-mention-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-normal);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-forge-mention-ext {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-size: 11px;
+}

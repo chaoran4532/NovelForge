@@ -1,0 +1,63 @@
+# OS / filesystem
+.DS_Store
+Thumbs.db
+
+# Editors / local workspace
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.codex
+.obsidian/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+server/.env
+server/.env.*
+!server/.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.python-version
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyre/
+.coverage
+.coverage.*
+htmlcov/
+dist/
+build/
+*.egg-info/
+.venv/
+venv/
+env/
+server/.venv/
+
+# Runtime data
+server/traces/
+*.log
+logs/
+
+# Node / TypeScript / Obsidian plugin
+node_modules/
+plugin/node_modules/
+plugin/main.js
+plugin/main.js.map
+plugin/dist/
+plugin/build/
+plugin/.tsbuildinfo
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local reference material / planning drafts
+references/
+docs/
