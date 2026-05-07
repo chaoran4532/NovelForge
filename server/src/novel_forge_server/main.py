@@ -3,11 +3,29 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .agent import build_agent_messages, parse_agent_response
 from .config import Settings, get_settings
+from .index_store import SQLiteIndexStore
 from .patches import build_patch
 from .prompts import build_messages
 from .providers import OpenAIProvider
-from .schemas import AgentChatRequest, AgentChatResponse, GenerationRequest, GenerationResponse, TokenUsage, TraceGetRequest
+from .schemas import (
+    AgentChatRequest,
+    AgentChatResponse,
+    FTSSearchRequest,
+    FTSSearchResponse,
+    GenerationRequest,
+    GenerationResponse,
+    PlanningContextRequest,
+    PlanningContextResponse,
+    SyncApplyResponse,
+    SyncPlanResponse,
+    SyncRequest,
+    TokenUsage,
+    TraceGetRequest,
+    VectorSearchRequest,
+    VectorSearchResponse,
+)
 from .trace_store import TraceStore
+from .vector_index import ChromaVectorIndex
 
 
 app = FastAPI(title="NovelForge Local Server", version="0.1.0")
@@ -45,7 +63,149 @@ async def health(app_settings: Settings = Depends(get_settings)) -> dict:
         "has_openai_api_key": bool(app_settings.openai_api_key),
         "openai_base_url": app_settings.openai_base_url,
         "trace_dir": str(app_settings.trace_dir),
+        "index_db_path": str(app_settings.index_db_path),
+        "vector_index_enabled": app_settings.vector_index_enabled,
+        "chroma_path": str(app_settings.chroma_path),
+        "chroma_collection": app_settings.chroma_collection,
+        "has_dedicated_embedding_api_key": bool(app_settings.embedding_api_key),
+        "has_embedding_api_key": bool(app_settings.embedding_api_key or app_settings.openai_api_key),
+        "embedding_base_url": app_settings.embedding_base_url or app_settings.openai_base_url,
+        "embedding_model": app_settings.embedding_model,
     }
+
+
+@app.post("/sync/plan", response_model=SyncPlanResponse, dependencies=[Depends(require_api_key)])
+async def sync_plan(
+    request: SyncRequest,
+    app_settings: Settings = Depends(get_settings),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> SyncPlanResponse:
+    response = SQLiteIndexStore(app_settings.index_db_path).plan(request)
+    trace_store.save(
+        {
+            "request": request.model_dump(),
+            "response": response.model_dump(),
+            "index_db_path": str(app_settings.index_db_path),
+        },
+        trace_id=request.request_id,
+    )
+    return response
+
+
+@app.post("/sync/apply", response_model=SyncApplyResponse, dependencies=[Depends(require_api_key)])
+async def sync_apply(
+    request: SyncRequest,
+    app_settings: Settings = Depends(get_settings),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> SyncApplyResponse:
+    response = SQLiteIndexStore(app_settings.index_db_path).apply(request)
+    if app_settings.vector_index_enabled and (response.files_upserted > 0 or response.files_deleted > 0):
+        if not embedding_api_key(app_settings):
+            response = response.model_copy(
+                update={
+                    "status": "partial_success",
+                    "vector_chunks_skipped": response.chunks_indexed,
+                    "warnings": [
+                        *response.warnings,
+                        "Vector indexing skipped: NOVEL_FORGE_EMBEDDING_API_KEY is not configured.",
+                    ],
+                }
+            )
+        else:
+            try:
+                vector_index = build_vector_index(app_settings)
+                vector_result = await vector_index.sync_files(request.files)
+                vector_warnings = vector_result.warning_list
+                response = response.model_copy(
+                    update={
+                        "status": "partial_success" if vector_warnings else response.status,
+                        "vector_chunks_indexed": vector_result.chunks_indexed,
+                        "vector_chunks_deleted": vector_result.chunks_deleted,
+                        "vector_chunks_skipped": vector_result.chunks_skipped,
+                        "warnings": [*response.warnings, *vector_warnings],
+                    }
+                )
+            except Exception as exc:
+                response = response.model_copy(
+                    update={
+                        "status": "partial_success",
+                        "vector_chunks_skipped": response.chunks_indexed,
+                        "warnings": [*response.warnings, f"Vector indexing skipped: {exc}"],
+                    }
+                )
+    trace_store.save(
+        {
+            "request": request.model_dump(),
+            "response": response.model_dump(),
+            "index_db_path": str(app_settings.index_db_path),
+        },
+        trace_id=request.request_id,
+    )
+    return response
+
+
+@app.post("/retrieve/planning-context", response_model=PlanningContextResponse, dependencies=[Depends(require_api_key)])
+async def retrieve_planning_context(
+    request: PlanningContextRequest,
+    app_settings: Settings = Depends(get_settings),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> PlanningContextResponse:
+    response = SQLiteIndexStore(app_settings.index_db_path).retrieve_planning_context(request)
+    trace_store.save(
+        {
+            "request": request.model_dump(),
+            "response": response.model_dump(),
+            "index_db_path": str(app_settings.index_db_path),
+        },
+        trace_id=request.request_id,
+    )
+    return response
+
+
+@app.post("/search_fts", response_model=FTSSearchResponse, dependencies=[Depends(require_api_key)])
+async def search_fts(
+    request: FTSSearchRequest,
+    app_settings: Settings = Depends(get_settings),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> FTSSearchResponse:
+    response = SQLiteIndexStore(app_settings.index_db_path).search_fts(request)
+    trace_store.save(
+        {
+            "request": request.model_dump(),
+            "response": response.model_dump(),
+            "index_db_path": str(app_settings.index_db_path),
+        },
+        trace_id=request.request_id,
+    )
+    return response
+
+
+@app.post("/search_vector", response_model=VectorSearchResponse, dependencies=[Depends(require_api_key)])
+async def search_vector(
+    request: VectorSearchRequest,
+    app_settings: Settings = Depends(get_settings),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> VectorSearchResponse:
+    try:
+        response = await build_vector_index(app_settings).search(request)
+    except Exception as exc:
+        response = VectorSearchResponse(
+            status="partial_success",
+            results=[],
+            warnings=[f"Vector search failed: {exc}"],
+            trace_id=request.request_id,
+        )
+    trace_store.save(
+        {
+            "request": request.model_dump(),
+            "response": response.model_dump(),
+            "index_db_path": str(app_settings.index_db_path),
+            "chroma_path": str(app_settings.chroma_path),
+            "chroma_collection": app_settings.chroma_collection,
+        },
+        trace_id=request.request_id,
+    )
+    return response
 
 
 @app.post("/generate", response_model=GenerationResponse, dependencies=[Depends(require_api_key)])
@@ -65,6 +225,34 @@ async def rewrite(
 ) -> GenerationResponse:
     normalized = request.model_copy(update={"mode": "rewrite"})
     return await _run_generation(normalized, app_settings, trace_store)
+
+
+def build_vector_index(app_settings: Settings) -> ChromaVectorIndex:
+    api_key = embedding_api_key(app_settings)
+    provider = (
+        OpenAIProvider(
+            api_key=api_key,
+            base_url=embedding_base_url(app_settings),
+        )
+        if api_key
+        else None
+    )
+    return ChromaVectorIndex(
+        db_path=app_settings.index_db_path,
+        chroma_path=app_settings.chroma_path,
+        collection_name=app_settings.chroma_collection,
+        embedding_provider=provider,
+        embedding_model=app_settings.embedding_model,
+        batch_size=app_settings.embedding_batch_size,
+    )
+
+
+def embedding_api_key(app_settings: Settings) -> str | None:
+    return app_settings.embedding_api_key or app_settings.openai_api_key
+
+
+def embedding_base_url(app_settings: Settings) -> str | None:
+    return app_settings.embedding_base_url or app_settings.openai_base_url
 
 
 @app.post("/trace/get", dependencies=[Depends(require_api_key)])

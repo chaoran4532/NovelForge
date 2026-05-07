@@ -6,7 +6,7 @@ The current codebase is an early but runnable vertical slice:
 
 - `plugin/`: Obsidian plugin. The Agent Chat UI now follows a Claudian-style chat shell and write/edit tool model.
 - `server/`: local FastAPI service. It calls an OpenAI-compatible model provider and returns Agent replies plus file-action proposals.
-- `docs/`: API, startup, and development notes.
+- `docs/`: architecture, implementation status, API, and development notes.
 - `references/claudian/`: upstream reference project used for UI and write/edit workflow design.
 
 ## Current Main Flow
@@ -46,10 +46,10 @@ They still use the original single-operation patch flow with `base_content_hash`
 
 ## Run Locally
 
-Start with [docs/STARTUP.md](docs/STARTUP.md).
+Start with [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 For implementation details, see:
 
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
+- [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 - [docs/API.md](docs/API.md)
-- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)
+- [docs/Architecture design.md](docs/Architecture%20design.md)

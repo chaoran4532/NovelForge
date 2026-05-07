@@ -19,3 +19,8 @@ class GenerationProvider(Protocol):
         max_output_tokens: int,
     ) -> ProviderResult:
         ...
+
+
+class EmbeddingProvider(Protocol):
+    async def embed_texts(self, texts: list[str], *, model: str) -> list[list[float]]:
+        ...

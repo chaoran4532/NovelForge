@@ -105,3 +105,48 @@ export interface AgentChatResponse {
   trace_id: string;
   token_usage: TokenUsage;
 }
+
+export interface SyncFilePayload {
+  path: string;
+  content?: string | null;
+  content_hash: string;
+  mtime?: number | null;
+  event: "upsert" | "delete";
+}
+
+export interface SyncRequest {
+  request_id: string;
+  vault_id?: string | null;
+  files: SyncFilePayload[];
+}
+
+export interface SyncPlanResponse {
+  status: "success" | "error" | "partial_success";
+  files_to_upsert: number;
+  files_to_delete: number;
+  skipped_unchanged: number;
+  estimated_chunks: number;
+  estimated_entities: number;
+  estimated_mentions: number;
+  estimated_planning_assets: number;
+  warnings: string[];
+  trace_id: string;
+}
+
+export interface SyncApplyResponse {
+  status: "success" | "error" | "partial_success";
+  files_upserted: number;
+  files_deleted: number;
+  chunks_indexed: number;
+  fts_chunks_indexed: number;
+  vector_chunks_indexed: number;
+  vector_chunks_deleted: number;
+  vector_chunks_skipped: number;
+  entities_upserted: number;
+  mentions_indexed: number;
+  planning_assets_indexed: number;
+  planning_edges_indexed: number;
+  skipped_unchanged: number;
+  warnings: string[];
+  trace_id: string;
+}

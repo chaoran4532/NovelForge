@@ -6,6 +6,7 @@ import {
   Plugin,
   PluginSettingTab,
   Setting,
+  TAbstractFile,
   FileView,
   TFile,
 } from "obsidian";
@@ -13,12 +14,17 @@ import {
 import { NovelForgeApi } from "./api";
 import { requestEditAuthorization } from "./authorization";
 import { NovelForgeChatView, VIEW_TYPE_NOVEL_FORGE_CHAT } from "./chat-view";
+import { runProjectInitialization } from "./project-init";
 import {
   AuthorizationDecision,
   DEFAULT_SETTINGS,
   GenerationResponse,
   NovelForgeSettings,
   Patch,
+  SyncApplyResponse,
+  SyncFilePayload,
+  SyncPlanResponse,
+  SyncRequest,
 } from "./types";
 import {
   applyUniqueTextReplacement,
@@ -33,6 +39,8 @@ export default class NovelForgePlugin extends Plugin {
   statusBarEl: HTMLElement;
   sessionAuthorizations = new Set<string>();
   lastFocusedFile: TFile | null = null;
+  private dirtyIndexPaths = new Set<string>();
+  private deletedIndexPaths = new Set<string>();
 
   async onload() {
     await this.loadSettings();
@@ -57,6 +65,29 @@ export default class NovelForgePlugin extends Plugin {
       })
     );
 
+    this.registerEvent(this.app.vault.on("create", (file) => this.markDirtyAbstractFile(file)));
+    this.registerEvent(this.app.vault.on("modify", (file) => this.markDirtyAbstractFile(file)));
+    this.registerEvent(
+      this.app.vault.on("delete", (file) => {
+        if (isMarkdownPath(file.path)) {
+          this.markDeletedIndexPath(file.path);
+        }
+      })
+    );
+    this.registerEvent(
+      this.app.vault.on("rename", (file, oldPath) => {
+        if (isMarkdownPath(oldPath)) {
+          this.markDeletedIndexPath(oldPath);
+        }
+        this.markDirtyAbstractFile(file);
+      })
+    );
+    this.registerEvent(
+      this.app.metadataCache.on("changed", (file) => {
+        this.markDirtyFile(file);
+      })
+    );
+
     this.registerView(
       VIEW_TYPE_NOVEL_FORGE_CHAT,
       (leaf) => new NovelForgeChatView(leaf, this)
@@ -71,6 +102,22 @@ export default class NovelForgePlugin extends Plugin {
       name: "NovelForge: Open Agent Chat",
       callback: () => {
         void this.activateChatView();
+      },
+    });
+
+    this.addCommand({
+      id: "novel-forge-initialize-project",
+      name: "NovelForge: Initialize Novel Settings",
+      callback: () => {
+        void this.initializeNovelProject();
+      },
+    });
+
+    this.addCommand({
+      id: "novel-forge-sync-sqlite-index",
+      name: "NovelForge: Sync SQLite Index",
+      callback: () => {
+        void this.syncSQLiteIndex();
       },
     });
 
@@ -107,6 +154,19 @@ export default class NovelForgePlugin extends Plugin {
     this.app.workspace.revealLeaf(leaf);
   }
 
+  async initializeNovelProject() {
+    await this.activateChatView();
+    const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_NOVEL_FORGE_CHAT)[0];
+    if (leaf?.view instanceof NovelForgeChatView) {
+      await leaf.view.beginProjectInitialization();
+      return;
+    }
+    const summary = await runProjectInitialization(this.app);
+    if (summary) {
+      this.markDirtyPaths(summary.actions.map((action) => action.target_path));
+    }
+  }
+
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
   }
@@ -128,6 +188,131 @@ export default class NovelForgePlugin extends Plugin {
   rememberFocusedFile(file: TFile | null) {
     if (file) {
       this.lastFocusedFile = file;
+    }
+  }
+
+  markDirtyPaths(paths: string[]) {
+    for (const path of paths) {
+      if (isMarkdownPath(path)) {
+        this.deletedIndexPaths.delete(path);
+        this.dirtyIndexPaths.add(path);
+      }
+    }
+  }
+
+  markDirtyFile(file: TFile | null) {
+    if (file && isMarkdownPath(file.path)) {
+      this.deletedIndexPaths.delete(file.path);
+      this.dirtyIndexPaths.add(file.path);
+    }
+  }
+
+  markDirtyAbstractFile(file: TAbstractFile) {
+    if (file instanceof TFile) {
+      this.markDirtyFile(file);
+    }
+  }
+
+  markDeletedIndexPath(path: string) {
+    this.dirtyIndexPaths.delete(path);
+    this.deletedIndexPaths.add(path);
+  }
+
+  async syncSQLiteIndex() {
+    try {
+      const files = await this.buildSyncFiles();
+      if (files.length === 0) {
+        new Notice("NovelForge: no Markdown files to sync.");
+        return;
+      }
+
+      const api = new NovelForgeApi(this.settings);
+      const planRequest: SyncRequest = {
+        request_id: randomId(),
+        vault_id: this.app.vault.getName(),
+        files,
+      };
+      const plan = await api.postJson("/sync/plan", planRequest) as SyncPlanResponse;
+      if (plan.status === "error") {
+        new Notice(`NovelForge sync plan failed: ${plan.warnings.join("; ") || "unknown error"}`);
+        return;
+      }
+
+      const applyRequest: SyncRequest = {
+        ...planRequest,
+        request_id: randomId(),
+      };
+      const apply = await api.postJson("/sync/apply", applyRequest) as SyncApplyResponse;
+      if (apply.status === "error") {
+        new Notice(`NovelForge sync failed: ${apply.warnings.join("; ") || "unknown error"}`);
+        return;
+      }
+
+      this.clearSyncedPaths(files);
+      const warningText = [...plan.warnings, ...apply.warnings].filter(Boolean).join("; ");
+      const stats = [
+        `${apply.files_upserted} files`,
+        `${apply.chunks_indexed} chunks`,
+        `${apply.fts_chunks_indexed ?? 0} FTS chunks`,
+        `${apply.vector_chunks_indexed ?? 0} vector chunks`,
+        `${apply.entities_upserted} entities`,
+        `${apply.mentions_indexed} mentions`,
+        `${apply.planning_assets_indexed} planning assets`,
+        `${apply.planning_edges_indexed ?? 0} planning edges`,
+        (apply.vector_chunks_deleted ?? 0) > 0 ? `${apply.vector_chunks_deleted} vector deleted` : "",
+        (apply.vector_chunks_skipped ?? 0) > 0 ? `${apply.vector_chunks_skipped} vector skipped` : "",
+        apply.files_deleted > 0 ? `${apply.files_deleted} deleted` : "",
+        apply.skipped_unchanged > 0 ? `${apply.skipped_unchanged} skipped` : "",
+      ].filter(Boolean).join(", ");
+      new Notice(`NovelForge sync complete: ${stats}.${warningText ? ` Warnings: ${warningText}` : ""}`);
+    } catch (error) {
+      new Notice(`NovelForge sync failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async buildSyncFiles(): Promise<SyncFilePayload[]> {
+    const pendingPaths = new Set([...this.dirtyIndexPaths, ...this.deletedIndexPaths]);
+    const files: SyncFilePayload[] = [];
+
+    if (pendingPaths.size === 0) {
+      for (const file of this.app.vault.getFiles()) {
+        if (isMarkdownPath(file.path)) {
+          files.push(await this.buildUpsertSyncFile(file));
+        }
+      }
+      return files;
+    }
+
+    for (const path of pendingPaths) {
+      const abstractFile = this.app.vault.getAbstractFileByPath(path);
+      if (abstractFile instanceof TFile && isMarkdownPath(abstractFile.path)) {
+        files.push(await this.buildUpsertSyncFile(abstractFile));
+      } else if (isMarkdownPath(path)) {
+        files.push({
+          path,
+          content_hash: `deleted:${path}`,
+          event: "delete",
+        });
+      }
+    }
+    return files;
+  }
+
+  private async buildUpsertSyncFile(file: TFile): Promise<SyncFilePayload> {
+    const content = await this.app.vault.read(file);
+    return {
+      path: file.path,
+      content,
+      content_hash: await sha256(content),
+      mtime: file.stat.mtime,
+      event: "upsert",
+    };
+  }
+
+  private clearSyncedPaths(files: SyncFilePayload[]) {
+    for (const file of files) {
+      this.dirtyIndexPaths.delete(file.path);
+      this.deletedIndexPaths.delete(file.path);
     }
   }
 
@@ -176,6 +361,7 @@ export default class NovelForgePlugin extends Plugin {
       }
       const applied = await this.applyPatchIfSafe(editor, patch);
       if (applied) {
+        this.markDirtyPaths([patch.target_file]);
         const action = patch.edit_kind === "add" ? "added" : "modified";
         new Notice(`NovelForge ${action}: ${patch.summary} Trace: ${response.trace_id}`);
       }
@@ -277,6 +463,10 @@ export default class NovelForgePlugin extends Plugin {
     }
     return true;
   }
+}
+
+function isMarkdownPath(path: string): boolean {
+  return path.toLowerCase().endsWith(".md");
 }
 
 class NovelForgeSettingTab extends PluginSettingTab {

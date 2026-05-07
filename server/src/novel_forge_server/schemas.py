@@ -10,6 +10,7 @@ ResponseStatus = Literal["success", "error", "partial_success"]
 ChatRole = Literal["user", "assistant"]
 AgentActionType = Literal["modify_file", "create_file", "create_folder", "delete_file"]
 ActionRisk = Literal["low", "medium", "high"]
+SyncFileEvent = Literal["upsert", "delete"]
 
 
 class CursorPosition(BaseModel):
@@ -140,3 +141,168 @@ class AgentChatResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     trace_id: str
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class SyncFilePayload(BaseModel):
+    path: str
+    content: str | None = None
+    content_hash: str
+    mtime: float | None = None
+    event: SyncFileEvent = "upsert"
+
+
+class SyncRequest(BaseModel):
+    request_id: str
+    vault_id: str | None = None
+    files: list[SyncFilePayload] = Field(default_factory=list)
+
+
+class SyncPlanResponse(BaseModel):
+    status: ResponseStatus
+    files_to_upsert: int = 0
+    files_to_delete: int = 0
+    skipped_unchanged: int = 0
+    estimated_chunks: int = 0
+    estimated_entities: int = 0
+    estimated_mentions: int = 0
+    estimated_planning_assets: int = 0
+    warnings: list[str] = Field(default_factory=list)
+    trace_id: str
+
+
+class SyncApplyResponse(BaseModel):
+    status: ResponseStatus
+    files_upserted: int = 0
+    files_deleted: int = 0
+    chunks_indexed: int = 0
+    fts_chunks_indexed: int = 0
+    vector_chunks_indexed: int = 0
+    vector_chunks_deleted: int = 0
+    vector_chunks_skipped: int = 0
+    entities_upserted: int = 0
+    mentions_indexed: int = 0
+    planning_assets_indexed: int = 0
+    planning_edges_indexed: int = 0
+    skipped_unchanged: int = 0
+    warnings: list[str] = Field(default_factory=list)
+    trace_id: str
+
+
+class PlanningContextRequest(BaseModel):
+    request_id: str
+    current_file: str | None = None
+    asset_id: int | None = None
+    project_name: str | None = None
+    volume_no: int | None = Field(default=None, ge=0)
+    chapter_no: int | None = Field(default=None, ge=0)
+    scene_no: int | None = Field(default=None, ge=0)
+    beat_no: int | None = Field(default=None, ge=0)
+    include_descendants: bool = False
+    max_depth: int = Field(default=4, ge=0, le=8)
+    max_assets: int = Field(default=20, ge=1, le=100)
+
+
+class PlanningContextAsset(BaseModel):
+    id: int
+    file_id: int
+    file_path: str
+    asset_type: str
+    title: str
+    status: str
+    project_name: str | None = None
+    volume_no: int | None = None
+    chapter_no: int | None = None
+    scene_no: int | None = None
+    beat_no: int | None = None
+    summary: str | None = None
+    metadata: dict = Field(default_factory=dict)
+    depth: int = 0
+    direction: Literal["seed", "ancestor", "descendant"] = "seed"
+
+
+class PlanningContextEdge(BaseModel):
+    id: int
+    source_asset_id: int | None = None
+    target_asset_id: int | None = None
+    source_entity_id: int | None = None
+    target_entity_id: int | None = None
+    relation_type: str
+    weight: float = 1.0
+    confidence: float = 1.0
+    source_type: str | None = None
+
+
+class PlanningContextResponse(BaseModel):
+    status: ResponseStatus
+    seed_assets: list[PlanningContextAsset] = Field(default_factory=list)
+    assets: list[PlanningContextAsset] = Field(default_factory=list)
+    edges: list[PlanningContextEdge] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    trace_id: str
+
+
+class FTSSearchRequest(BaseModel):
+    request_id: str
+    query: str = Field(min_length=1)
+    limit: int = Field(default=10, ge=1, le=50)
+    file_path_prefix: str | None = None
+    source_types: list[str] = Field(default_factory=list)
+
+
+class FTSSearchResult(BaseModel):
+    chunk_id: int
+    file_id: int
+    file_path: str
+    heading: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+    source_type: str | None = None
+    text: str
+    snippet: str
+    score: float
+    matched_entities: list[str] = Field(default_factory=list)
+
+
+class FTSSearchResponse(BaseModel):
+    status: ResponseStatus
+    results: list[FTSSearchResult] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    trace_id: str
+
+
+class VectorSearchRequest(BaseModel):
+    request_id: str
+    query: str = Field(min_length=1)
+    limit: int = Field(default=10, ge=1, le=50)
+    file_path_prefix: str | None = None
+    source_types: list[str] = Field(default_factory=list)
+    entity_ids: list[int] = Field(default_factory=list)
+    project_name: str | None = None
+    volume_no: int | None = Field(default=None, ge=0)
+    chapter_no: int | None = Field(default=None, ge=0)
+    scene_no: int | None = Field(default=None, ge=0)
+    beat_no: int | None = Field(default=None, ge=0)
+    planning_asset_id: int | None = Field(default=None, ge=1)
+    asset_type: str | None = None
+
+
+class VectorSearchResult(BaseModel):
+    chunk_id: int
+    file_id: int
+    file_path: str
+    heading: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+    source_type: str | None = None
+    text: str
+    distance: float
+    score: float
+    metadata: dict = Field(default_factory=dict)
+    matched_entities: list[str] = Field(default_factory=list)
+
+
+class VectorSearchResponse(BaseModel):
+    status: ResponseStatus
+    results: list[VectorSearchResult] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    trace_id: str

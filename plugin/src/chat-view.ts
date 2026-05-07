@@ -9,6 +9,7 @@ import {
   getToolSummary,
   NovelForgeToolCall,
 } from "./file-ops";
+import { getProjectRootLabel, runProjectInitialization } from "./project-init";
 import {
   AgentChatResponse,
   AgentContextFile,
@@ -96,6 +97,22 @@ export class NovelForgeChatView extends ItemView {
 
     const headerActionsEl = headerEl.createDiv({ cls: "novel-forge-shell-actions" });
     new Setting(headerActionsEl)
+      .addButton((button) =>
+        button
+          .setIcon("folder-plus")
+          .setTooltip("初始化小说设定骨架")
+          .onClick(() => {
+            void this.plugin.initializeNovelProject();
+          })
+      )
+      .addButton((button) =>
+        button
+          .setIcon("database")
+          .setTooltip("同步 SQLite 索引")
+          .onClick(() => {
+            void this.plugin.syncSQLiteIndex();
+          })
+      )
       .addButton((button) =>
         button
           .setIcon("refresh-cw")
@@ -217,6 +234,31 @@ export class NovelForgeChatView extends ItemView {
       this.renderMessages();
       this.updateContextRow();
     }
+  }
+
+  async beginProjectInitialization() {
+    const summary = await runProjectInitialization(this.app);
+    if (!summary) {
+      return;
+    }
+    const details = [
+      `创建 ${summary.applied} 项`,
+      summary.skipped.length > 0 ? `跳过 ${summary.skipped.length} 项` : "",
+      summary.failed > 0 ? `失败 ${summary.failed} 项` : "",
+    ].filter(Boolean).join("，");
+    const assistantMessage: ViewChatMessage = {
+      id: randomId(),
+      role: "assistant",
+      content: `已为《${summary.projectName}》初始化小说设定骨架，目标目录：${getProjectRootLabel(summary.rootDir)}。${details}。`,
+      timestamp: Date.now(),
+      toolCalls: [],
+      warnings: summary.failures.length > 0 ? summary.failures : [],
+      traceId: null,
+    };
+    this.plugin.markDirtyPaths(summary.actions.map((action) => action.target_path));
+    this.messages.push(assistantMessage);
+    this.renderMessages();
+    this.updateContextRow();
   }
 
   private async *queryNovelForge(request: Record<string, any>): AsyncGenerator<NovelForgeStreamChunk> {
@@ -595,6 +637,9 @@ export class NovelForgeChatView extends ItemView {
     this.actionStates.set(toolCall.id, { status: "applying", message: "正在应用..." });
     statusEl.setText("正在应用...");
     const result = await applyFileAction(this.app, toolCall.sourceAction);
+    if (result.ok) {
+      this.plugin.markDirtyPaths([toolCall.sourceAction.target_path]);
+    }
     this.actionStates.set(toolCall.id, {
       status: result.ok ? "applied" : "failed",
       message: result.message,

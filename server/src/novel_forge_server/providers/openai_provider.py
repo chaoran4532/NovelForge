@@ -28,3 +28,13 @@ class OpenAIProvider:
         usage = response.usage.model_dump() if response.usage else {}
         raw = response.model_dump(exclude_none=True)
         return ProviderResult(text=text.strip(), model=model, token_usage=usage, raw=raw)
+
+    async def embed_texts(self, texts: list[str], *, model: str) -> list[list[float]]:
+        if not texts:
+            return []
+        response = await self._client.embeddings.create(
+            model=model,
+            input=texts,
+            encoding_format="float",
+        )
+        return [item.embedding for item in sorted(response.data, key=lambda item: item.index)]

@@ -41,6 +41,7 @@ server/.venv/
 
 # Runtime data
 server/traces/
+server/data/
 *.log
 logs/
 
@@ -60,4 +61,6 @@ pnpm-debug.log*
 
 # Local reference material / planning drafts
 references/
-docs/
+# docs/
+
+Obsidian_test/ 

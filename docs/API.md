@@ -1,0 +1,482 @@
+# NovelForge API
+
+本地服务是模型调用、prompt 构造、JSON 解析和 trace 记录层。它不会直接写入 Obsidian vault；所有文件变更都返回给插件端，由用户授权后通过 Obsidian API 应用。
+
+默认地址：
+
+```text
+http://127.0.0.1:8765
+```
+
+如果设置了 `NOVEL_FORGE_API_KEY`，插件请求需要携带相同的本地服务密钥。
+
+## `GET /health`
+
+返回服务状态、模型配置摘要、trace 目录、SQLite 索引库路径和 API key 配置状态。
+
+用途：
+
+- 插件状态栏健康检查。
+- 本地启动后确认服务可用。
+
+## `POST /agent/chat`
+
+当前主要 Agent 入口。Obsidian 命令：
+
+```text
+NovelForge: Open Agent Chat
+```
+
+### 请求
+
+```json
+{
+  "request_id": "uuid",
+  "conversation_id": "uuid-or-null",
+  "messages": [
+    {
+      "role": "user",
+      "content": "@设定.md 根据设定和当前章节，生成下一章。"
+    }
+  ],
+  "current_file": "正文/第一章.md",
+  "active_file_hash": "sha256...",
+  "context_files": [
+    {
+      "path": "正文/第一章.md",
+      "content": "当前文件全文",
+      "content_hash": "sha256...",
+      "reason": "active"
+    }
+  ],
+  "known_context_files": [
+    {
+      "path": "上轮已读.md",
+      "content_hash": "sha256..."
+    }
+  ],
+  "selection": "当前选区，可为空",
+  "nearby_text": "光标附近正文",
+  "vault_files": [
+    "正文/第一章.md",
+    "设定.md"
+  ],
+  "max_output_tokens": 6000
+}
+```
+
+`context_files` 会包含当前工作文件和显式 `@file` 引用的文件全文。`known_context_files` 当前主要为后续会话记忆扩展预留。
+
+### 响应
+
+```json
+{
+  "status": "success",
+  "conversation_id": "uuid",
+  "assistant_message": "我准备创建下一章，请在下方授权 Write 操作。",
+  "actions": [
+    {
+      "action_id": "uuid",
+      "type": "create_file",
+      "target_path": "正文/第二章.md",
+      "summary": "生成第二章正文。",
+      "risk": "medium",
+      "base_content_hash": null,
+      "old_text": null,
+      "new_text": null,
+      "content": "第二章正文全文..."
+    }
+  ],
+  "warnings": [],
+  "trace_id": "uuid",
+  "token_usage": {
+    "prompt_tokens": 3000,
+    "completion_tokens": 4000,
+    "total_tokens": 7000
+  }
+}
+```
+
+### Action 类型
+
+| 后端 action | 插件工具 | 写入语义 |
+| --- | --- | --- |
+| `create_file` | `Write` | 写入完整文件；目标存在时会覆盖 |
+| `modify_file` | `Edit` | 用 `new_string` 替换唯一匹配的 `old_string` |
+| `create_folder` | `CreateFolder` | 创建目录，父目录不存在时递归创建 |
+| `delete_file` | `Delete` | 移入 Obsidian vault trash，高风险 |
+
+写入约束：
+
+- 所有文件变更都必须由用户授权。
+- vault 路径必须是相对路径，不能以 `/`、`.` 开头，也不能包含 `..`。
+- `Edit` 默认要求 `old_string` 只出现一次。
+- `Delete` 固定按高风险操作处理。
+
+## 项目初始化
+
+Obsidian 命令：
+
+```text
+NovelForge: Initialize Novel Settings
+```
+
+当前设定骨架初始化不调用单独 API。插件端本地生成固定设定骨架并直接写入缺失路径；已有文件和目录会跳过，不会覆盖。
+
+初始化弹窗只收集作品名称，固定写入当前 Obsidian vault 根目录：
+
+```text
+作品设定主页.md
+00_作品/
+01_世界观/
+02_大纲/
+03_人物/
+04_章节规划/
+正文/
+06_提案与变更/
+```
+
+后续如果模板需要由模型动态生成，或需要把初始化计划写入 trace，可再增加：
+
+```text
+POST /project/init/plan
+```
+
+## `POST /sync/plan`
+
+计算 Markdown 文件同步计划，不写入 SQLite 业务表。Obsidian 插件会在手动同步时先调用该接口，再调用 `/sync/apply`。
+
+请求：
+
+```json
+{
+  "request_id": "uuid",
+  "vault_id": "MyNovelVault",
+  "files": [
+    {
+      "path": "作品设定主页.md",
+      "content": "---\nnf_type: \"project\"\nproject: \"长夜\"\nstatus: \"draft\"\n---\n\n# 作品设定主页\n\n[[主角]] 出场。",
+      "content_hash": "sha256...",
+      "mtime": 1760000000000,
+      "event": "upsert"
+    },
+    {
+      "path": "旧设定.md",
+      "content_hash": "deleted:旧设定.md",
+      "event": "delete"
+    }
+  ]
+}
+```
+
+响应：
+
+```json
+{
+  "status": "success",
+  "files_to_upsert": 1,
+  "files_to_delete": 1,
+  "skipped_unchanged": 0,
+  "estimated_chunks": 1,
+  "estimated_entities": 1,
+  "estimated_mentions": 1,
+  "estimated_planning_assets": 1,
+  "warnings": [],
+  "trace_id": "uuid"
+}
+```
+
+## `POST /sync/apply`
+
+执行 SQLite 派生索引同步。后端只写本地索引库，不写 Obsidian vault。
+
+当前索引范围：
+
+- `files`：路径、标题、mtime、hash、删除 tombstone。
+- `chunks`：按 heading 或段落切分的 Markdown chunk，带 0-based 行号和 chunk hash。
+- `entities`：来自 `[[wikilink]]` 和实体类 `nf_type` 文件的保守实体。
+- `mentions`：wikilink mention，支持 `[[目标]]`、`[[目标|别名]]`、`[[目标#标题|别名]]`。
+- `planning_assets`：来自 frontmatter `nf_type` 的规划资产索引。
+- `planning_edges`：来自规划文件正文 `[[wikilink]]`、可选 `parents` / `related_plotlines` 和保守系统层级推断的规划关系。
+- `chunks_fts`：chunk 级 FTS5/BM25 关键词索引，包含 chunk 原文、路径、heading、规划资产标题、wikilink 实体名/别名，并为连续中文生成 2/3 字 n-gram 增强 token。
+- ChromaDB：可配置的本地 chunk 向量索引，metadata 绑定 SQLite chunk/file/planning/entity 信息。
+
+规划资产的卷、章、场景和 beat 编号优先读取 frontmatter；缺失时会从路径和标题中的 `第01卷`、`第001章`、`场景01`、`beat01` 等常见模式兜底解析。`scene_list` 不需要维护 `scene` 字段。
+
+响应：
+
+```json
+{
+  "status": "success",
+  "files_upserted": 1,
+  "files_deleted": 0,
+  "chunks_indexed": 2,
+  "fts_chunks_indexed": 2,
+  "vector_chunks_indexed": 2,
+  "vector_chunks_deleted": 0,
+  "vector_chunks_skipped": 0,
+  "entities_upserted": 1,
+  "mentions_indexed": 1,
+  "planning_assets_indexed": 1,
+  "planning_edges_indexed": 2,
+  "skipped_unchanged": 3,
+  "warnings": [],
+  "trace_id": "uuid"
+}
+```
+
+向量索引默认启用。embedding 优先使用 `NOVEL_FORGE_EMBEDDING_API_KEY` / `NOVEL_FORGE_EMBEDDING_BASE_URL` / `NOVEL_FORGE_EMBEDDING_MODEL`；未设置 embedding 专用 key 时，回退使用 `NOVEL_FORGE_OPENAI_API_KEY` / `NOVEL_FORGE_OPENAI_BASE_URL`。没有任何可用 key 或 embedding 失败时，SQLite/FTS 同步不会回滚；响应会降为 `partial_success`，并在 `warnings` 中说明向量索引跳过原因。
+
+本阶段不实现 Hybrid RAG context packing 或 LLM 实体抽取。
+
+## `POST /search_fts`
+
+调试用 FTS5 关键词检索接口。用于验证 SQLite FTS/BM25 召回，不会写 Obsidian vault，也不会调用模型。
+
+请求：
+
+```json
+{
+  "request_id": "uuid",
+  "query": "玄铁令",
+  "limit": 10,
+  "file_path_prefix": "05_正文/",
+  "source_types": ["author_text", "outline"]
+}
+```
+
+`file_path_prefix` 和 `source_types` 可省略。连续中文关键词会使用索引期生成的 2/3 字 n-gram token 增强召回；单字中文查询不作为主要支持目标。
+
+响应：
+
+```json
+{
+  "status": "success",
+  "results": [
+    {
+      "chunk_id": 7,
+      "file_id": 3,
+      "file_path": "05_正文/第01卷/第001章.md",
+      "heading": "第001章",
+      "start_line": 7,
+      "end_line": 9,
+      "source_type": "outline",
+      "text": "# 第001章\n\n沈照握住玄铁令，秘火在掌心复燃。",
+      "snippet": "# 第001章\n\n沈照握住[玄铁令]，秘火在掌心复燃。",
+      "score": 0.000001,
+      "matched_entities": ["沈照"]
+    }
+  ],
+  "warnings": [],
+  "trace_id": "uuid"
+}
+```
+
+curl 示例：
+
+```bash
+curl -s http://127.0.0.1:8765/search_fts \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id":"debug-fts-1","query":"秘火","limit":5}'
+```
+
+## `POST /search_vector`
+
+调试用 ChromaDB 向量检索接口。它会对查询文本生成 embedding，并在本地 Chroma collection 中召回语义相近 chunk。该接口不会写 Obsidian vault。
+
+请求：
+
+```json
+{
+  "request_id": "uuid",
+  "query": "能照出旧伤的火焰",
+  "limit": 10,
+  "file_path_prefix": "01_世界观/",
+  "source_types": ["outline"],
+  "entity_ids": [1],
+  "project_name": "长夜",
+  "volume_no": 1,
+  "chapter_no": 1,
+  "scene_no": null,
+  "beat_no": null,
+  "planning_asset_id": 12,
+  "asset_type": "world"
+}
+```
+
+所有过滤字段都可省略。`chapter_no`、`asset_type`、`source_types` 等标量条件会下推给 Chroma `where`；`entity_ids` 和 `file_path_prefix` 会 over-fetch 后在服务端过滤。
+
+响应：
+
+```json
+{
+  "status": "success",
+  "results": [
+    {
+      "chunk_id": 7,
+      "file_id": 3,
+      "file_path": "01_世界观/秘火与玄铁令.md",
+      "heading": "秘火与玄铁令",
+      "start_line": 7,
+      "end_line": 9,
+      "source_type": "outline",
+      "text": "秘火是一种能照出旧伤的苍白火焰。",
+      "distance": 0.22,
+      "score": 0.82,
+      "metadata": {
+        "chunk_id": 7,
+        "file_id": 3,
+        "file_path": "01_世界观/秘火与玄铁令.md",
+        "asset_type": "world",
+        "entity_ids": [],
+        "entity_names": []
+      },
+      "matched_entities": []
+    }
+  ],
+  "warnings": [],
+  "trace_id": "uuid"
+}
+```
+
+curl 示例：
+
+```bash
+curl -s http://127.0.0.1:8765/search_vector \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id":"debug-vector-1","query":"能照出旧伤的火焰","limit":5}'
+```
+
+## `POST /retrieve/planning-context`
+
+调试用规划上下文检索接口。它从当前规划资产、文件路径或卷/章/场景编号出发，沿 `planning_edges` 向上查找章节目标、卷纲、系列大纲等上游规划。默认只返回上游；需要查看下游资产时设置 `include_descendants: true`。
+
+请求：
+
+```json
+{
+  "request_id": "uuid",
+  "current_file": "04_章节规划/第01卷/第001章_场景.md",
+  "max_depth": 4,
+  "max_assets": 20
+}
+```
+
+也可以用编号检索：
+
+```json
+{
+  "request_id": "uuid",
+  "project_name": "长夜",
+  "volume_no": 1,
+  "chapter_no": 1
+}
+```
+
+响应：
+
+```json
+{
+  "status": "success",
+  "seed_assets": [
+    {
+      "id": 12,
+      "file_id": 21,
+      "file_path": "04_章节规划/第01卷/第001章_场景.md",
+      "asset_type": "scene_list",
+      "title": "第001章场景列表",
+      "status": "draft",
+      "project_name": "长夜",
+      "volume_no": 1,
+      "chapter_no": 1,
+      "scene_no": null,
+      "beat_no": null,
+      "summary": "场景顺序...",
+      "metadata": {},
+      "depth": 0,
+      "direction": "seed"
+    }
+  ],
+  "assets": [
+    { "id": 12, "file_id": 21, "file_path": "04_章节规划/第01卷/第001章_场景.md", "asset_type": "scene_list", "title": "第001章场景列表", "status": "draft", "depth": 0, "direction": "seed" },
+    { "id": 11, "file_id": 20, "file_path": "04_章节规划/第01卷/第001章.md", "asset_type": "chapter_goal", "title": "第001章", "status": "draft", "depth": 1, "direction": "ancestor" }
+  ],
+  "edges": [
+    {
+      "id": 31,
+      "source_asset_id": 12,
+      "target_asset_id": 11,
+      "source_entity_id": null,
+      "target_entity_id": null,
+      "relation_type": "derives_from",
+      "weight": 0.75,
+      "confidence": 0.75,
+      "source_type": "system_hierarchy"
+    }
+  ],
+  "warnings": [],
+  "trace_id": "uuid"
+}
+```
+
+当前 edge 来源：
+
+- `wikilink_mention`：规划资产正文里的 `[[ ]]` 指向的实体。
+- `frontmatter_parent`：可选 `parents` 指向的父规划资产。
+- `frontmatter_related_plotlines`：`related_plotlines` 指向的情节线。
+- `system_hierarchy`：按 `series_outline -> volume_outline -> chapter_goal -> scene_list -> scene_beat -> draft_chunk` 推断的基础层级。
+
+`related_entities` 不作为普通用户需要维护的字段；用户自然写入的 `[[ ]]` 是实体关联的主要来源。
+
+## `POST /generate`
+
+旧版续写命令使用：
+
+```text
+NovelForge: Continue Writing
+```
+
+返回单操作 patch，插件在用户授权后应用，并校验 `base_content_hash`。
+
+## `POST /rewrite`
+
+旧版改写命令使用：
+
+```text
+NovelForge: Rewrite Selection
+```
+
+返回单操作 patch，插件在用户授权后只替换选区，并校验 `base_content_hash` 与选区文本。
+
+### `/generate` 与 `/rewrite` 请求示例
+
+```json
+{
+  "request_id": "uuid",
+  "current_file": "第一卷/第10章.md",
+  "cursor_position": { "line": 120, "ch": 8 },
+  "selection": "",
+  "nearby_text": "光标附近正文",
+  "user_prompt": "主角察觉异样，继续写",
+  "mode": "continue",
+  "write_policy": {
+    "allow_patch": true,
+    "allow_new_entity_proposal": false,
+    "allow_fact_update_proposal": false,
+    "link_density": "light"
+  },
+  "base_content_hash": "sha256...",
+  "selection_range": null,
+  "max_output_tokens": 6000
+}
+```
+
+## `POST /trace/get`
+
+```json
+{
+  "trace_id": "uuid"
+}
+```
+
+返回服务器保存的 JSON trace。
