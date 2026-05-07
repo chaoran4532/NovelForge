@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .agent import build_agent_messages, parse_agent_response
 from .config import Settings, get_settings
+from .continue_writing import run_continue_writing_graph
 from .index_store import SQLiteIndexStore
 from .patches import build_patch
 from .prompts import build_messages
@@ -237,6 +238,8 @@ async def generate(
     app_settings: Settings = Depends(get_settings),
     trace_store: TraceStore = Depends(get_trace_store),
 ) -> GenerationResponse:
+    if request.mode == "continue":
+        return await _run_continue_generation(request, app_settings, trace_store)
     return await _run_generation(request, app_settings, trace_store)
 
 
@@ -453,6 +456,48 @@ async def _run_generation(
         trace_store.save(
             {
                 **trace_payload,
+                "error": {
+                    "type": exc.__class__.__name__,
+                    "message": str(exc),
+                },
+                "response": response.model_dump(),
+            },
+            trace_id=request.request_id,
+        )
+        return response
+
+
+async def _run_continue_generation(
+    request: GenerationRequest,
+    app_settings: Settings,
+    trace_store: TraceStore,
+) -> GenerationResponse:
+    try:
+        provider = OpenAIProvider(
+            api_key=app_settings.openai_api_key,
+            base_url=app_settings.openai_base_url,
+        )
+        return await run_continue_writing_graph(
+            request,
+            provider=provider,
+            retriever=build_hybrid_retriever(app_settings),
+            model=app_settings.openai_model,
+            max_output_tokens=request.max_output_tokens or app_settings.max_output_tokens,
+            trace_store=trace_store,
+        )
+    except Exception as exc:
+        response = GenerationResponse(
+            status="error",
+            edit_kind=None,
+            summary="ContinueWritingGraph failed; no edits were applied.",
+            generated_text="",
+            patch=None,
+            warnings=[str(exc)],
+            trace_id=request.request_id,
+        )
+        trace_store.save(
+            {
+                "request": request.model_dump(),
                 "error": {
                     "type": exc.__class__.__name__,
                     "message": str(exc),

@@ -7,6 +7,7 @@ Mode = Literal["continue", "rewrite"]
 EditKind = Literal["add", "modify"]
 PatchOperationType = Literal["insert_text", "replace_range", "replace_unique_text"]
 ResponseStatus = Literal["success", "error", "partial_success"]
+PlanningReviewStatus = Literal["pass", "warning", "fail"]
 ChatRole = Literal["user", "assistant"]
 AgentActionType = Literal["modify_file", "create_file", "create_folder", "delete_file"]
 ActionRisk = Literal["low", "medium", "high"]
@@ -74,6 +75,14 @@ class TokenUsage(BaseModel):
     raw: dict | None = None
 
 
+class PlanningReviewResult(BaseModel):
+    status: PlanningReviewStatus
+    summary: str = ""
+    warnings: list[str] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    raw: dict | str | None = None
+
+
 class GenerationResponse(BaseModel):
     status: ResponseStatus
     edit_kind: EditKind | None = None
@@ -83,6 +92,8 @@ class GenerationResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     trace_id: str
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
+    retrieval_context: "RetrieveContextResponse | None" = None
+    planning_review: PlanningReviewResult | None = None
 
 
 class TraceGetRequest(BaseModel):

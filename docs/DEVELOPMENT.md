@@ -12,7 +12,7 @@ docs/     架构、进度、API、开发与启动文档
 
 关键插件模块：
 
-- `plugin/src/main.ts`：插件入口、命令注册、设置页、旧版续写/改写命令。
+- `plugin/src/main.ts`：插件入口、命令注册、设置页、续写/改写命令和 patch 应用。
 - `plugin/src/chat-view.ts`：Agent Chat 面板、`@file` 上下文、工具卡片渲染。
 - `plugin/src/project-init.ts`：小说项目初始化骨架和 Markdown 模板。
 - `plugin/src/file-ops.ts`：写入工具执行器。
@@ -22,9 +22,10 @@ docs/     架构、进度、API、开发与启动文档
 关键服务端模块：
 
 - `server/src/novel_forge_server/main.py`：FastAPI 路由。
+- `server/src/novel_forge_server/continue_writing.py`：ContinueWritingGraph 本地编排、Planning Reviewer 和 trace payload。
 - `server/src/novel_forge_server/agent.py`：Agent Chat 请求处理与 JSON action 解析。
 - `server/src/novel_forge_server/prompts.py`：生成和 Agent Chat prompt。
-- `server/src/novel_forge_server/patches.py`：旧版 patch 生成。
+- `server/src/novel_forge_server/patches.py`：单操作 patch 生成。
 - `server/src/novel_forge_server/trace_store.py`：JSON trace。
 - `server/src/novel_forge_server/providers/openai_provider.py`：OpenAI-compatible provider。
 

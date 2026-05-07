@@ -56,6 +56,8 @@ export interface GenerationResponse {
   warnings: string[];
   trace_id: string;
   token_usage: TokenUsage;
+  retrieval_context?: RetrieveContextResponse | null;
+  planning_review?: PlanningReviewResult | null;
 }
 
 export interface TokenUsage {
@@ -63,6 +65,14 @@ export interface TokenUsage {
   completion_tokens?: number;
   total_tokens?: number;
   raw?: Record<string, unknown>;
+}
+
+export interface PlanningReviewResult {
+  status: "pass" | "warning" | "fail";
+  summary: string;
+  warnings: string[];
+  evidence_refs: string[];
+  raw?: Record<string, unknown> | string | null;
 }
 
 export type AuthorizationDecision = "allow_once" | "allow_session" | "deny";

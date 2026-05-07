@@ -2853,7 +2853,85 @@ RAG debug panel
 
 ---
 
-### Phase 8：规划类 Agent Workflow
+### 阶段重排说明
+
+原 Phase 8 / 9 / 10 同时覆盖了规划生成 workflow、章节 / 场景 / beat 到正文的闭环，以及 ContinueWritingGraph 本身，粒度存在重叠。落地顺序应先交付用户可见、可审计的正文续写垂直切片，再扩展章节 / 场景 / beat 生成闭环，最后实现完整规划类 Agent Workflow。
+
+因此后续阶段按以下职责拆分：
+
+```text
+Phase 8：ContinueWritingGraph 垂直切片，让 /generate continue 可用且 trace 可审计
+Phase 9：章节目标 / 场景 / beat 到正文生成闭环增强
+Phase 10：完整规划类 Agent Workflow，包括 /planning/expand 和 /planning/reconcile
+Phase 11：完整 Proposal 机制
+```
+
+---
+
+### Phase 8：ContinueWritingGraph 垂直切片
+
+目标：
+
+```text
+/generate continue
+Request Planner
+Planning / RAG Context Retrieval
+Writer
+Planning Reviewer
+Patch Builder
+trace 记录
+```
+
+交付：
+
+```text
+/generate 续写路径正式接入 ContinueWritingGraph
+读取 Hybrid RAG packed context 和上游 planning assets
+Planning Reviewer 输出 pass / warning / fail
+patch 插入 Obsidian
+trace 记录请求、检索证据、writer prompt、reviewer 结果和 patch
+```
+
+实施取舍：
+
+```text
+这是 Phase 9 / Phase 10 的最小可用闭环。
+本阶段不实现完整 proposal、Auto Linker、完整 Consistency Reviewer。
+缺少章节目标、场景或 beat 时不阻断写作，只在 warnings 和 trace 中记录规划约束缺口。
+```
+
+当前状态：已跑通。`/generate` 在 `mode == "continue"` 时进入本地确定性 ContinueWritingGraph，不引入 LangGraph 依赖；`/rewrite` 仍走原 `build_messages -> provider -> build_patch` 流程。续写 graph 固定执行 Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder、Trace Payload。Writer prompt 已注入 Hybrid RAG 的 `packed_context`、planning assets、top hits、当前文件、光标附近正文和用户 prompt，并移除了“当前版本没有完整 RAG”的旧描述。
+
+Planning Reviewer 先运行确定性检查，包括空输出、Markdown 代码块泄漏、解释性前后缀、双链密度、缺失 chapter_goal / scene_beat 规划资产、patch 目标和插入位置异常；随后使用同一个 generation model 做轻量 JSON reviewer，返回 `pass | warning | fail`、summary、warnings 和 evidence refs。`pass` 与 `warning` 返回可自动应用的 insert patch，warning 会透出到 response；`fail` 或 reviewer JSON 不可解析时返回 `partial_success`，保留 patch 预览但设置 `patch.auto_apply=false`。
+
+Trace 已记录原始 request、request planner 输出、retrieval request/response、writer prompt/result、deterministic reviewer findings、reviewer prompt/result、planning review、patch、final response，并在 token usage 中区分 writer / reviewer usage。
+
+---
+
+### Phase 9：章节目标 / 场景 / beat 到正文生成闭环
+
+目标：
+
+```text
+章节目标拆场景
+场景拆 beat
+beat 生成段落
+正文偏离规划 warning / proposal 入口
+```
+
+交付：
+
+```text
+ParagraphGenerationGraph
+依赖 Phase 8 的 ContinueWritingGraph 生成段落
+Planning Reviewer 检查段落是否偏离 chapter_goal / scene / beat
+trace 记录上游规划证据
+正文反向更新规划 proposal 的最小入口
+```
+
+---
+
+### Phase 10：规划类 Agent Workflow
 
 目标：
 
@@ -2877,53 +2955,6 @@ PlanReconcileGraph
 /planning/reconcile
 规划资产 Markdown patch
 规划偏离 warning / proposal
-```
-
----
-
-### Phase 9：章节目标 / 场景 / beat 到正文生成闭环
-
-目标：
-
-```text
-章节目标拆场景
-场景拆 beat
-beat 生成段落
-正文反向更新规划 proposal
-```
-
-交付：
-
-```text
-ParagraphGenerationGraph
-ContinueWritingGraph 读取 planning context
-Planning Reviewer
-trace 记录上游规划证据
-```
-
----
-
-### Phase 10：ContinueWritingGraph
-
-目标：
-
-```text
-Request Planner
-Planning Context Retrieval
-Writer
-Grounding Reviewer
-Planning Reviewer
-Auto Linker
-Patch Builder
-```
-
-交付：
-
-```text
-/generate 正式可用
-轻量双链标注
-patch 插入 Obsidian
-trace 记录
 ```
 
 ---
@@ -3288,12 +3319,13 @@ Agent：
 然后再做：
 
 ```text
-9. 规划类 Agent Workflow
-10. proposal 机制
-11. facts 时间线
-12. 吃书检查
-13. eval 回归测试
-14. FreeAgentGraph
+9. 章节目标 / 场景 / beat 到正文生成闭环增强
+10. 规划类 Agent Workflow：/planning/expand + /planning/reconcile
+11. proposal 机制
+12. facts 时间线
+13. 吃书检查
+14. eval 回归测试
+15. FreeAgentGraph
 ```
 
 不要一开始就做完全自由 Agent。  

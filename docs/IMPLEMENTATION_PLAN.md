@@ -4,10 +4,10 @@
 
 ## 当前结论
 
-架构文档中的步骤 6：
+架构文档中的步骤 8：
 
 ```text
-ChromaDB 向量检索跑通
+ContinueWritingGraph + Planning Reviewer + trace 跑通
 ```
 
 当前已经完成端到端 MVP 闭环。
@@ -24,13 +24,17 @@ ChromaDB 向量检索跑通
 - `/retrieve/planning-context`：按当前文件、asset id 或卷/章/场景编号返回 seed assets、上游 assets 和 edges。
 - `/search_fts`：按关键词执行 SQLite FTS5/BM25 检索，返回 chunk、路径、行号、snippet、score 和 matched entities。
 - `/search_vector`：按语义执行 ChromaDB 向量检索，返回 chunk、路径、行号、distance、score、metadata 和 matched entities。
+- `/retrieve/context`：Hybrid RAG 调试接口，组合 Planning Asset、graph、FTS5/BM25 和 ChromaDB 向量召回，返回 packed context、hits、sections、planning assets 和 warnings。
+- `/agent/chat`：每轮自动注入 Hybrid RAG packed context，并在 trace 中保存 retrieval context 和 prompt。
+- `/generate mode=continue`：已接入 ContinueWritingGraph，执行 Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
+- Planning Reviewer：确定性检查 + 同模型轻量 JSON reviewer；`warning` 保持 `patch.auto_apply=true`，`fail` 或非法 JSON 返回 `partial_success` 且 `patch.auto_apply=false`。
 - 中文关键词：同步时生成 2/3 字 n-gram 增强 token，可命中 `秘火`、`玄铁令` 等连续中文短词。
 - 插件命令：`NovelForge: Sync SQLite Index`。
 - Chat 面板工具栏入口：数据库按钮。
 - 插件 dirty 队列：监听 create/modify/delete/rename 和 metadata cache changed。
 - 项目初始化和 Agent 工具写入成功后，相关 Markdown 文件会进入 dirty 队列。
 
-实现路径为插件端收集 Markdown 文件内容和 hash，调用 `/sync/plan` 后再调用 `/sync/apply`。后端在同步后维护 chunks/entities/mentions/planning_assets/planning_edges/chunks_fts，并在配置 embedding provider 后维护 ChromaDB 向量索引；规划上下文通过 `/retrieve/planning-context` 调试检索，关键词召回通过 `/search_fts` 调试检索，语义召回通过 `/search_vector` 调试检索。后端只写派生索引，不直接写 Obsidian vault。
+实现路径为插件端收集 Markdown 文件内容和 hash，调用 `/sync/plan` 后再调用 `/sync/apply`。后端在同步后维护 chunks/entities/mentions/planning_assets/planning_edges/chunks_fts，并在配置 embedding provider 后维护 ChromaDB 向量索引；规划上下文通过 `/retrieve/planning-context` 调试检索，关键词召回通过 `/search_fts` 调试检索，语义召回通过 `/search_vector` 调试检索，Hybrid RAG 通过 `/retrieve/context` 组合召回并打包上下文。`/agent/chat` 和 `/generate mode=continue` 已消费 Hybrid RAG；后端只写派生索引和 trace，不直接写 Obsidian vault。
 
 ## 已完成垂直切片
 
@@ -38,13 +42,16 @@ ChromaDB 向量检索跑通
 - `server/`：FastAPI 本地服务，使用 OpenAI-compatible provider。
 - `/health`：服务健康检查。
 - `/agent/chat`：Agent Chat 主入口，返回回复、actions、warnings、trace。
-- `/generate`、`/rewrite`：旧版续写和改写命令。
+- `/generate`：continue 路径已接入 ContinueWritingGraph，返回 insert patch、retrieval_context、planning_review 和 trace。
+- `/rewrite`：保留旧版选区改写命令。
 - `/trace/get`：读取 JSON trace。
 - `/sync/plan`、`/sync/apply`：SQLite 基础索引同步。
 - `/retrieve/planning-context`：规划资产上游上下文检索。
 - `/search_fts`：SQLite FTS5 关键词检索。
 - `/search_vector`：ChromaDB 向量检索。
+- `/retrieve/context`：Hybrid RAG context packing。
 - Agent Chat 上下文：当前文件、选区、附近正文、vault 文件列表、显式 `@file` 文件全文。
+- Continue Writing Graph：Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder、Trace Payload。
 - 写入授权：`Write`、`Edit`、`CreateFolder`、`Delete` 工具卡片。
 - 项目初始化：Markdown 规划骨架和模板。
 - SQLite 基础索引：files、chunks、wikilink entities、mentions、frontmatter planning_assets、wikilink-driven planning_edges、chunks_fts。
@@ -83,6 +90,27 @@ ChromaDB 向量检索跑通
 | 按 planning_asset_id / asset_type 过滤 | 已实现 |
 | chunk upsert / delete | 已实现，`/sync/apply` 变更文件后同步 Chroma |
 
+## 步骤 7 验收对照
+
+| 架构目标 | 当前状态 |
+| --- | --- |
+| Hybrid RAG 多路召回 | 已实现，Planning Asset + graph + FTS5/BM25 + vector |
+| rerank reasons | 已实现，返回可解释 `sources` / `reasons` |
+| context packing | 已实现，返回 `packed_context` 和 sections |
+| Agent Chat 接入 RAG | 已实现，trace 保存 retrieval context 和 prompt |
+| 无 embedding 降级 | 已实现，降级到 Planning Asset + FTS + graph |
+
+## 步骤 8 验收对照
+
+| 架构目标 | 当前状态 |
+| --- | --- |
+| `/generate continue` 接入 ContinueWritingGraph | 已实现，`/rewrite` 不变 |
+| Writer prompt 注入 RAG / planning context | 已实现，包含 packed context、planning assets、top hits、当前文件和附近正文 |
+| Planning Reviewer | 已实现，确定性检查 + 同模型 JSON reviewer |
+| `pass` / `warning` / `fail` 行为 | 已实现，fail 或非法 JSON 返回 `partial_success` 且禁用 auto apply |
+| trace 可审计 | 已实现，记录 request、retrieval、writer、reviewer、patch、final response |
+| Obsidian_test 覆盖 | 已实现，测试同步样例库并断言 trace 中包含 planning evidence、Hybrid RAG context 和 reviewer 结果 |
+
 ## 当前限制
 
 - 项目初始化模板是固定内置版本，还不能按题材、篇幅、写法偏好动态生成。
@@ -93,18 +121,21 @@ ChromaDB 向量检索跑通
 - 卷/章/场景/beat 编号当前支持 frontmatter 显式值和路径/标题常见模式兜底。
 - `related_entities` 不作为普通用户需要维护的默认入口。
 - 正文 chunk 与章节目标 / beat 的关联仍需要最低限度 `nf_type: draft_chunk`；完全普通正文的自动定位留到后续 Agent/RAG 阶段。
-- FTS5 和 ChromaDB 已可调试检索，但尚未接入 Agent Chat、Hybrid RAG、rerank 或 context packing。
 - 暂无 GraphRAG。
 - `/agent/chat` 仍是一次性 HTTP JSON 响应，不是真流式。
 - Agent JSON 仍依赖模型遵守协议；当前通过较高输出预算降低截断风险。
 - Agent Chat 的 diff 是轻量预览，不是完整三路 merge。
+- `/generate continue` 目前是本地确定性 orchestrator，不引入 LangGraph。
+- Planning Reviewer 是轻量审阅，不等同完整 Consistency Reviewer。
+- 缺少章节目标 / 场景 / beat 时不阻断续写，只返回 warnings 并进入 trace。
+- 完整 proposal、Auto Linker、facts 时间线、正文反向 reconcile 仍未实现。
 - 会话授权只保存在插件内存中。
 
 ## 下一阶段优先级
 
-1. Hybrid RAG、rerank 和 context packing。
-2. Proposal 机制：新实体、新事实、新关系先进入待确认。
-3. Continue Writing workflow 与 Planning Reviewer。
+1. 章节目标 / 场景 / beat 到正文生成闭环增强。
+2. 规划类 Agent Workflow：`/planning/expand` 和 `/planning/reconcile`。
+3. Proposal 机制：新实体、新事实、新关系先进入待确认。
 
 ## 验证记录
 
@@ -117,5 +148,5 @@ cd plugin && npm run build
 
 结果：
 
-- 后端测试：`31 passed`。
+- 后端测试：`41 passed, 1 skipped`。
 - 插件构建：TypeScript 检查和 esbuild production build 成功。

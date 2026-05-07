@@ -494,17 +494,61 @@ curl -s http://127.0.0.1:8765/search_vector \
 
 ## `POST /generate`
 
-旧版续写命令使用：
+续写命令使用：
 
 ```text
 NovelForge: Continue Writing
 ```
 
-返回单操作 patch，插件在用户授权后应用，并校验 `base_content_hash`。
+当请求 `mode == "continue"` 时，服务端会运行 ContinueWritingGraph：
+
+```text
+Request Planner
+Retrieve Context
+Writer
+Planning Reviewer
+Patch Builder
+Trace Payload
+```
+
+Graph 会读取 Hybrid RAG `packed_context`、planning assets、top hits、当前文件、光标附近正文和用户 prompt。返回仍使用 `GenerationResponse` / `Patch` 结构，插件写入流程不变：先授权，再检查 `patch.auto_apply` 和 `base_content_hash`，最后插入正文。
+
+`GenerationResponse` 对 continue 额外包含：
+
+```json
+{
+  "retrieval_context": {
+    "status": "success",
+    "packed_context": "...",
+    "sections": [],
+    "hits": [],
+    "planning_assets": [],
+    "warnings": [],
+    "trace_id": "uuid-retrieval"
+  },
+  "planning_review": {
+    "status": "pass",
+    "summary": "规划检查通过。",
+    "warnings": [],
+    "evidence_refs": [
+      "04_章节规划/第01卷/第001章.md"
+    ],
+    "raw": {}
+  }
+}
+```
+
+Planning Reviewer 行为：
+
+- `pass`：正常返回 insert patch，`patch.auto_apply=true`。
+- `warning`：返回 insert patch，`patch.auto_apply=true`，warnings 同时进入 response 和 patch。
+- `fail` 或 reviewer JSON 不可解析：返回 `status=partial_success`，保留 patch 预览，但 `patch.auto_apply=false`。
+
+Trace 会保存 request、request planner、retrieval request/response、writer prompt/result、deterministic reviewer findings、reviewer prompt/result、planning review、patch、final response；`token_usage.raw` 中区分 `writer` 和 `reviewer`。
 
 ## `POST /rewrite`
 
-旧版改写命令使用：
+改写命令使用：
 
 ```text
 NovelForge: Rewrite Selection
