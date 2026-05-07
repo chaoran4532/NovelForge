@@ -15,6 +15,7 @@ import {
   AgentContextFile,
   AgentKnownContextFile,
   ChatMessage,
+  RetrieveContextResponse,
   TokenUsage,
 } from "./types";
 import { getNearbyText, randomId, sha256 } from "./utils";
@@ -36,6 +37,7 @@ interface ViewChatMessage extends ChatMessage {
   warnings?: string[];
   traceId?: string | null;
   tokenUsage?: TokenUsage;
+  retrievalContext?: RetrieveContextResponse | null;
   durationMs?: number;
   isPending?: boolean;
 }
@@ -45,6 +47,7 @@ type NovelForgeStreamChunk =
   | { type: "tool_calls"; toolCalls: NovelForgeToolCall[] }
   | { type: "notice"; content: string; level: "info" | "warning" }
   | { type: "usage"; usage: TokenUsage }
+  | { type: "retrieval"; retrievalContext: RetrieveContextResponse | null }
   | { type: "trace"; traceId: string | null }
   | { type: "done" };
 
@@ -275,6 +278,7 @@ export class NovelForgeChatView extends ItemView {
     if (response.actions.length > 0) {
       yield { type: "tool_calls", toolCalls: response.actions.map(actionToToolCall) };
     }
+    yield { type: "retrieval", retrievalContext: response.retrieval_context ?? null };
     yield { type: "usage", usage: response.token_usage };
     yield { type: "trace", traceId: response.trace_id };
     yield { type: "done" };
@@ -290,6 +294,8 @@ export class NovelForgeChatView extends ItemView {
       message.warnings = [...(message.warnings ?? []), `${prefix}: ${chunk.content}`];
     } else if (chunk.type === "usage") {
       message.tokenUsage = chunk.usage;
+    } else if (chunk.type === "retrieval") {
+      message.retrievalContext = chunk.retrievalContext;
     } else if (chunk.type === "trace") {
       message.traceId = chunk.traceId;
     }
@@ -552,12 +558,52 @@ export class NovelForgeChatView extends ItemView {
         this.renderWriteToolBlock(contentEl, toolCall);
       }
 
+      if (message.role === "assistant" && message.retrievalContext) {
+        this.renderRetrievalDebugBlock(contentEl, message.retrievalContext);
+      }
+
       if (message.role === "assistant" && (message.traceId || message.tokenUsage || message.durationMs !== undefined)) {
         this.renderAssistantFooter(contentEl, message);
       }
     }
 
     this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+  }
+
+  private renderRetrievalDebugBlock(containerEl: HTMLElement, retrieval: RetrieveContextResponse) {
+    const detailsEl = containerEl.createEl("details", { cls: "novel-forge-rag-debug" });
+    const summaryEl = detailsEl.createEl("summary", { cls: "novel-forge-rag-summary" });
+    const iconEl = summaryEl.createSpan({ cls: "novel-forge-rag-icon" });
+    setIcon(iconEl, "search");
+    summaryEl.createSpan({
+      text: `RAG ${retrieval.status}: ${retrieval.hits.length} hits, ${retrieval.planning_assets.length} assets`,
+      cls: "novel-forge-rag-title",
+    });
+
+    if (retrieval.warnings.length > 0) {
+      detailsEl.createDiv({ text: retrieval.warnings.join("; "), cls: "novel-forge-rag-warning" });
+    }
+
+    const assetRowEl = detailsEl.createDiv({ cls: "novel-forge-rag-assets" });
+    for (const asset of retrieval.planning_assets.slice(0, 6)) {
+      assetRowEl.createSpan({
+        text: `${asset.asset_type}: ${asset.title}`,
+        cls: "novel-forge-rag-pill",
+      });
+    }
+
+    const hitsEl = detailsEl.createDiv({ cls: "novel-forge-rag-hits" });
+    for (const hit of retrieval.hits.slice(0, 8)) {
+      const hitEl = hitsEl.createDiv({ cls: "novel-forge-rag-hit" });
+      const headEl = hitEl.createDiv({ cls: "novel-forge-rag-hit-head" });
+      headEl.createSpan({ text: hit.file_path, cls: "novel-forge-rag-path" });
+      headEl.createSpan({ text: hit.score.toFixed(3), cls: "novel-forge-rag-score" });
+      hitEl.createDiv({ text: hit.sources.join(", "), cls: "novel-forge-rag-sources" });
+      if (hit.reasons.length > 0) {
+        hitEl.createDiv({ text: hit.reasons.slice(0, 4).join("; "), cls: "novel-forge-rag-reasons" });
+      }
+      hitEl.createDiv({ text: hit.snippet, cls: "novel-forge-rag-snippet" });
+    }
   }
 
   private renderWriteToolBlock(containerEl: HTMLElement, toolCall: NovelForgeToolCall) {

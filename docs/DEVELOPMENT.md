@@ -304,6 +304,9 @@ cd plugin && npm run build
 - 修改包含 `[[主角]]` 的 Markdown 后同步，SQLite 中是否出现对应 entity 和 mention。
 - 在章节目标或场景规划文件正文中写入 `[[主角]]` 后同步，SQLite 中是否出现 `wikilink_mention` 来源的 `involves_entity` planning edge。
 - 调用 `/retrieve/planning-context` 是否能从正文 `draft_chunk` 返回 scene beat、场景列表、章节目标、卷纲、系列大纲等上游 assets；场景列表文件不需要维护 `scene` frontmatter。
+- 调用 `/retrieve/context` 是否能返回 packed context、可解释 rerank reasons，并在 embedding 不可用时降级为 Planning Asset + FTS + graph。
+- Agent Chat 回复下方是否显示折叠式 RAG debug panel，且 prompt trace 中包含 `retrieval_context`。
+- 真实 embedding smoke 可按需运行：`NOVEL_FORGE_RUN_REAL_EMBEDDING_TEST=1` 并配置 embedding key 后执行 `cd server && uv run pytest tests/test_retrieval.py -k real_embedding`。
 
 ## 当前工程边界
 
@@ -313,7 +316,7 @@ cd plugin && npm run build
 - SQLite 基础索引已支持 `files/chunks/entities/mentions/planning_assets/planning_edges/chunks_fts`，ChromaDB 已支持 chunk 向量索引；两者仍是派生索引。
 - Agent Chat 写入工具不以 `base_content_hash` 作为主要安全机制。
 - 旧版 `/generate` 和 `/rewrite` 仍使用单 patch 与 hash 校验。
-- FTS5 和 ChromaDB 已可调试检索；暂无 Hybrid RAG、proposal 存储和 LangGraph workflow。
+- FTS5、ChromaDB 和 Hybrid RAG 已可调试检索；暂无 proposal 存储和 LangGraph workflow。
 
 ## 故障排查
 

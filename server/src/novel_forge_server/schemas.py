@@ -141,6 +141,7 @@ class AgentChatResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     trace_id: str
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
+    retrieval_context: "RetrieveContextResponse | None" = None
 
 
 class SyncFilePayload(BaseModel):
@@ -304,5 +305,50 @@ class VectorSearchResult(BaseModel):
 class VectorSearchResponse(BaseModel):
     status: ResponseStatus
     results: list[VectorSearchResult] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    trace_id: str
+
+
+class RetrieveContextRequest(BaseModel):
+    request_id: str
+    query: str = ""
+    current_file: str | None = None
+    selection: str = ""
+    nearby_text: str = ""
+    limit: int = Field(default=12, ge=1, le=50)
+    max_context_chars: int = Field(default=10000, ge=1000, le=50000)
+    include_debug: bool = True
+    file_path_prefix: str | None = None
+    source_types: list[str] = Field(default_factory=list)
+    project_name: str | None = None
+    volume_no: int | None = Field(default=None, ge=0)
+    chapter_no: int | None = Field(default=None, ge=0)
+    scene_no: int | None = Field(default=None, ge=0)
+    beat_no: int | None = Field(default=None, ge=0)
+
+
+class RetrieveContextSection(BaseModel):
+    title: str
+    content: str
+    citations: list[str] = Field(default_factory=list)
+
+
+class RetrieveContextHit(BaseModel):
+    file_path: str
+    chunk_id: int | None = None
+    score: float
+    sources: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    matched_entities: list[str] = Field(default_factory=list)
+    snippet: str
+    metadata: dict = Field(default_factory=dict)
+
+
+class RetrieveContextResponse(BaseModel):
+    status: ResponseStatus
+    packed_context: str
+    sections: list[RetrieveContextSection] = Field(default_factory=list)
+    hits: list[RetrieveContextHit] = Field(default_factory=list)
+    planning_assets: list[PlanningContextAsset] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     trace_id: str

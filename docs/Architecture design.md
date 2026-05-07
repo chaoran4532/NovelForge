@@ -2822,7 +2822,7 @@ chunk upsert / delete
 向量索引同步
 ```
 
-当前状态：已跑通。`/sync/apply` 可配置地把有效 chunks 写入本地 ChromaDB，record id 使用 `chunk:{chunk_id}`，metadata 绑定 SQLite chunk/file/planning/entity 信息；`/search_vector` 支持语义召回和基础 metadata 过滤。暂未接入 Hybrid RAG、rerank 或 Agent Chat 上下文。
+当前状态：已跑通。`/sync/apply` 可配置地把有效 chunks 写入本地 ChromaDB，record id 使用 `chunk:{chunk_id}`，metadata 绑定 SQLite chunk/file/planning/entity 信息；`/search_vector` 支持语义召回和基础 metadata 过滤，并已作为 Hybrid RAG 的一路召回接入 `/retrieve/context` 和 Agent Chat 上下文。
 
 ---
 
@@ -2848,6 +2848,8 @@ Context Packing
 可解释 rerank reasons
 RAG debug panel
 ```
+
+当前状态：已跑通。`/retrieve/context` 会组合保守 Entity Linking、实体 mention 图谱召回、Planning Asset Retrieval、FTS5/BM25 和 ChromaDB 向量召回，按来源、实体命中、规划资产类型、章节距离和未来章节惩罚做可解释 rerank，再输出 `packed_context`、sections、hits、planning assets 和 warnings。`/agent/chat` 每轮自动注入 packed context，Obsidian Chat 会在 assistant 回复中显示折叠式 RAG debug panel。无 embedding key 或向量检索失败时降级为 Planning Asset + FTS + graph，不中断 Agent Chat。
 
 ---
 

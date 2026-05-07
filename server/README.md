@@ -46,6 +46,7 @@ NOVEL_FORGE_MAX_OUTPUT_TOKENS=1200
 - `POST /agent/chat`
 - `POST /sync/plan`
 - `POST /sync/apply`
+- `POST /retrieve/context`
 - `POST /retrieve/planning-context`
 - `POST /search_fts`
 - `POST /search_vector`
@@ -53,7 +54,9 @@ NOVEL_FORGE_MAX_OUTPUT_TOKENS=1200
 - `POST /rewrite`
 - `POST /trace/get`
 
-`/sync/plan` and `/sync/apply` maintain the local SQLite derived index for Markdown files, chunks, wikilink entities, mentions, planning assets, planning edges, and FTS5 rows. When vector indexing is enabled and an OpenAI-compatible embedding key is configured, `/sync/apply` also maintains local ChromaDB chunk embeddings. Embedding can use `NOVEL_FORGE_EMBEDDING_API_KEY` / `NOVEL_FORGE_EMBEDDING_BASE_URL`, separate from the generation provider. `/retrieve/planning-context`, `/search_fts`, and `/search_vector` are debugging retrieval endpoints. The server still never writes to an Obsidian vault.
+`/sync/plan` and `/sync/apply` maintain the local SQLite derived index for Markdown files, chunks, wikilink entities, mentions, planning assets, planning edges, and FTS5 rows. When vector indexing is enabled and an OpenAI-compatible embedding key is configured, `/sync/apply` also maintains local ChromaDB chunk embeddings. Embedding can use `NOVEL_FORGE_EMBEDDING_API_KEY` / `NOVEL_FORGE_EMBEDDING_BASE_URL`, separate from the generation provider.
+
+`/retrieve/context` is the Hybrid RAG debugging endpoint. It combines conservative entity linking, planning asset retrieval, entity mention graph retrieval, FTS5/BM25, ChromaDB vector search, explainable rerank reasons, and context packing. If embedding is not configured or vector search fails, it returns a warning and falls back to planning assets, FTS, and graph results. `/agent/chat` runs the same retrieval path before model generation and includes `retrieval_context` in the response for the Obsidian debug panel. The server still never writes to an Obsidian vault.
 
 ## Agent Chat
 
@@ -64,6 +67,7 @@ NOVEL_FORGE_MAX_OUTPUT_TOKENS=1200
 - `warnings`
 - `trace_id`
 - `token_usage`
+- `retrieval_context`
 
 The plugin adapts returned actions into Claudian-style write tools:
 
@@ -78,4 +82,10 @@ The plugin displays the tool diff and applies the write only after user authoriz
 
 ```bash
 uv run pytest
+```
+
+The deterministic test suite uses fake embeddings. To run the optional Obsidian_test real embedding smoke test, configure embedding credentials and run:
+
+```bash
+NOVEL_FORGE_RUN_REAL_EMBEDDING_TEST=1 uv run pytest tests/test_retrieval.py -k real_embedding
 ```

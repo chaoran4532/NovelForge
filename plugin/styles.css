@@ -375,6 +375,109 @@
   background: var(--background-secondary);
 }
 
+.novel-forge-rag-debug {
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-secondary);
+  font-size: 12px;
+}
+
+.novel-forge-rag-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  color: var(--text-muted);
+}
+
+.novel-forge-rag-icon {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  color: var(--text-accent);
+}
+
+.novel-forge-rag-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.novel-forge-rag-title,
+.novel-forge-rag-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-forge-rag-warning {
+  margin-top: 8px;
+  color: var(--text-warning);
+}
+
+.novel-forge-rag-assets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.novel-forge-rag-pill {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--background-primary);
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-forge-rag-hits {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.novel-forge-rag-hit {
+  padding-top: 7px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.novel-forge-rag-hit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.novel-forge-rag-path {
+  min-width: 0;
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+}
+
+.novel-forge-rag-score {
+  flex: 0 0 auto;
+  color: var(--text-accent);
+  font-family: var(--font-monospace);
+}
+
+.novel-forge-rag-sources,
+.novel-forge-rag-reasons {
+  margin-top: 3px;
+  color: var(--text-muted);
+}
+
+.novel-forge-rag-snippet {
+  margin-top: 4px;
+  color: var(--text-normal);
+  white-space: pre-wrap;
+}
+
 .novel-forge-composer {
   position: relative;
   padding: 10px 12px 12px;

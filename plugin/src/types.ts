@@ -104,6 +104,52 @@ export interface AgentChatResponse {
   warnings: string[];
   trace_id: string;
   token_usage: TokenUsage;
+  retrieval_context?: RetrieveContextResponse | null;
+}
+
+export interface RetrieveContextSection {
+  title: string;
+  content: string;
+  citations: string[];
+}
+
+export interface RetrieveContextHit {
+  file_path: string;
+  chunk_id?: number | null;
+  score: number;
+  sources: string[];
+  reasons: string[];
+  matched_entities: string[];
+  snippet: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface PlanningContextAsset {
+  id: number;
+  file_id: number;
+  file_path: string;
+  asset_type: string;
+  title: string;
+  status: string;
+  project_name?: string | null;
+  volume_no?: number | null;
+  chapter_no?: number | null;
+  scene_no?: number | null;
+  beat_no?: number | null;
+  summary?: string | null;
+  metadata: Record<string, unknown>;
+  depth: number;
+  direction: "seed" | "ancestor" | "descendant";
+}
+
+export interface RetrieveContextResponse {
+  status: "success" | "error" | "partial_success";
+  packed_context: string;
+  sections: RetrieveContextSection[];
+  hits: RetrieveContextHit[];
+  planning_assets: PlanningContextAsset[];
+  warnings: string[];
+  trace_id: string;
 }
 
 export interface SyncFilePayload {

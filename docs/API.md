@@ -227,7 +227,7 @@ POST /project/init/plan
 
 向量索引默认启用。embedding 优先使用 `NOVEL_FORGE_EMBEDDING_API_KEY` / `NOVEL_FORGE_EMBEDDING_BASE_URL` / `NOVEL_FORGE_EMBEDDING_MODEL`；未设置 embedding 专用 key 时，回退使用 `NOVEL_FORGE_OPENAI_API_KEY` / `NOVEL_FORGE_OPENAI_BASE_URL`。没有任何可用 key 或 embedding 失败时，SQLite/FTS 同步不会回滚；响应会降为 `partial_success`，并在 `warnings` 中说明向量索引跳过原因。
 
-本阶段不实现 Hybrid RAG context packing 或 LLM 实体抽取。
+Hybrid RAG 已通过 `/retrieve/context` 接入。当前版本不做 LLM 实体抽取，Entity Linking 使用 SQLite 中已有实体名和 mention surface 的保守字符串匹配。
 
 ## `POST /search_fts`
 
@@ -346,6 +346,70 @@ curl -s http://127.0.0.1:8765/search_vector \
   -H 'Content-Type: application/json' \
   -d '{"request_id":"debug-vector-1","query":"能照出旧伤的火焰","limit":5}'
 ```
+
+## `POST /retrieve/context`
+
+统一 Hybrid RAG 调试接口。它会组合 Entity Linking、Planning Asset Retrieval、实体 mention 图谱召回、FTS5/BM25 和 ChromaDB 向量召回，合并去重后 rerank，并返回 packed context 与可解释 reasons。该接口只读本地派生索引，不写 vault。
+
+请求：
+
+```json
+{
+  "request_id": "uuid",
+  "query": "沈照拿到玄铁令后秘火照出旧伤，下一章该遵守哪些设定",
+  "current_file": "05_正文/第01卷/第001章.md",
+  "selection": "",
+  "nearby_text": "光标附近正文",
+  "limit": 12,
+  "max_context_chars": 10000,
+  "include_debug": true,
+  "file_path_prefix": null,
+  "source_types": [],
+  "project_name": "长夜",
+  "volume_no": 1,
+  "chapter_no": 1,
+  "scene_no": null,
+  "beat_no": null
+}
+```
+
+响应：
+
+```json
+{
+  "status": "success",
+  "packed_context": "## Planning Assets\n- [chapter_goal] 第001章 ...",
+  "sections": [
+    {
+      "title": "Planning Assets",
+      "content": "- [chapter_goal] 第001章 ...",
+      "citations": ["04_章节规划/第01卷/第001章.md"]
+    }
+  ],
+  "hits": [
+    {
+      "file_path": "01_世界观/秘火与玄铁令.md",
+      "chunk_id": 7,
+      "score": 0.82,
+      "sources": ["fts", "planning", "vector"],
+      "reasons": ["planning asset keyword match: world / 秘火, 玄铁", "vector similarity score 0.710"],
+      "matched_entities": ["沈照"],
+      "snippet": "秘火能够照出被誓约遮蔽的[旧伤]...",
+      "metadata": {
+        "asset_type": "world",
+        "start_line": 7,
+        "end_line": 9,
+        "source_type": "outline"
+      }
+    }
+  ],
+  "planning_assets": [],
+  "warnings": [],
+  "trace_id": "uuid"
+}
+```
+
+如果 embedding key 未配置或向量检索失败，接口会返回 `partial_success` 风格 warning，但仍保留 Planning Asset + FTS + graph 召回结果。`/agent/chat` 会在每轮调用模型前自动运行同等检索，并把 `packed_context` 注入 prompt；响应中的 `retrieval_context` 供 Obsidian RAG debug 面板展示。
 
 ## `POST /retrieve/planning-context`
 

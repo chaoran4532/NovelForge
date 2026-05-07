@@ -3,7 +3,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from .schemas import AgentChatRequest, AgentChatResponse, AgentFileAction
+from .schemas import AgentChatRequest, AgentChatResponse, AgentFileAction, RetrieveContextResponse
 
 
 AGENT_SYSTEM_PROMPT = """你是 NovelForge 的本地写作 Agent，运行在 Obsidian 插件中。
@@ -40,7 +40,10 @@ JSON 格式：
 """
 
 
-def build_agent_messages(request: AgentChatRequest) -> list[dict[str, str]]:
+def build_agent_messages(
+    request: AgentChatRequest,
+    retrieval_context: RetrieveContextResponse | None = None,
+) -> list[dict[str, str]]:
     visible_files = "\n".join(f"- {path}" for path in request.vault_files[:200]) or "(未提供)"
     chat_history = "\n".join(
         f"{message.role}: {message.content}" for message in request.messages[-12:]
@@ -49,6 +52,7 @@ def build_agent_messages(request: AgentChatRequest) -> list[dict[str, str]]:
     known_context_files = "\n".join(
         f"- {item.path} ({item.content_hash})" for item in request.known_context_files
     ) or "(无)"
+    rag_context = retrieval_context.packed_context if retrieval_context and retrieval_context.packed_context else "(未检索到)"
     content = f"""当前 Obsidian vault 文件列表：
 {visible_files}
 
@@ -66,6 +70,9 @@ def build_agent_messages(request: AgentChatRequest) -> list[dict[str, str]]:
 
 光标附近正文：
 {request.nearby_text or "(未提供)"}
+
+RAG 检索上下文：
+{rag_context}
 
 最近对话：
 {chat_history or "(无)"}

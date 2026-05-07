@@ -7,6 +7,7 @@ from .index_store import SQLiteIndexStore
 from .patches import build_patch
 from .prompts import build_messages
 from .providers import OpenAIProvider
+from .retrieval import HybridRetriever
 from .schemas import (
     AgentChatRequest,
     AgentChatResponse,
@@ -16,6 +17,8 @@ from .schemas import (
     GenerationResponse,
     PlanningContextRequest,
     PlanningContextResponse,
+    RetrieveContextRequest,
+    RetrieveContextResponse,
     SyncApplyResponse,
     SyncPlanResponse,
     SyncRequest,
@@ -208,6 +211,26 @@ async def search_vector(
     return response
 
 
+@app.post("/retrieve/context", response_model=RetrieveContextResponse, dependencies=[Depends(require_api_key)])
+async def retrieve_context(
+    request: RetrieveContextRequest,
+    app_settings: Settings = Depends(get_settings),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> RetrieveContextResponse:
+    response = await build_hybrid_retriever(app_settings).retrieve(request)
+    trace_store.save(
+        {
+            "request": request.model_dump(),
+            "response": response.model_dump(),
+            "index_db_path": str(app_settings.index_db_path),
+            "chroma_path": str(app_settings.chroma_path),
+            "chroma_collection": app_settings.chroma_collection,
+        },
+        trace_id=request.request_id,
+    )
+    return response
+
+
 @app.post("/generate", response_model=GenerationResponse, dependencies=[Depends(require_api_key)])
 async def generate(
     request: GenerationRequest,
@@ -247,6 +270,13 @@ def build_vector_index(app_settings: Settings) -> ChromaVectorIndex:
     )
 
 
+def build_hybrid_retriever(app_settings: Settings) -> HybridRetriever:
+    vector_index = None
+    if app_settings.vector_index_enabled and embedding_api_key(app_settings):
+        vector_index = build_vector_index(app_settings)
+    return HybridRetriever(SQLiteIndexStore(app_settings.index_db_path), vector_index)
+
+
 def embedding_api_key(app_settings: Settings) -> str | None:
     return app_settings.embedding_api_key or app_settings.openai_api_key
 
@@ -272,13 +302,26 @@ async def agent_chat(
     app_settings: Settings = Depends(get_settings),
     trace_store: TraceStore = Depends(get_trace_store),
 ) -> AgentChatResponse:
-    messages = build_agent_messages(request)
+    retrieval_context = await build_hybrid_retriever(app_settings).retrieve(
+        RetrieveContextRequest(
+            request_id=request.request_id,
+            query=last_user_message(request),
+            current_file=request.current_file,
+            selection=request.selection,
+            nearby_text=request.nearby_text,
+            limit=12,
+            max_context_chars=10000,
+            include_debug=True,
+        )
+    )
+    messages = build_agent_messages(request, retrieval_context)
     max_output_tokens = max(
         request.max_output_tokens or app_settings.max_output_tokens,
         AGENT_CHAT_MIN_OUTPUT_TOKENS,
     )
     trace_payload = {
         "request": request.model_dump(),
+        "retrieval_context": retrieval_context.model_dump(),
         "prompt": messages,
         "model": app_settings.openai_model,
     }
@@ -300,6 +343,7 @@ async def agent_chat(
             token_usage=provider_result.token_usage,
             trace_id=request.request_id,
         )
+        response = response.model_copy(update={"retrieval_context": retrieval_context})
         trace_store.save(
             {
                 **trace_payload,
@@ -321,6 +365,7 @@ async def agent_chat(
             actions=[],
             warnings=[str(exc)],
             trace_id=request.request_id,
+            retrieval_context=retrieval_context,
         )
         trace_store.save(
             {
@@ -334,6 +379,13 @@ async def agent_chat(
             trace_id=request.request_id,
         )
         return response
+
+
+def last_user_message(request: AgentChatRequest) -> str:
+    for message in reversed(request.messages):
+        if message.role == "user":
+            return message.content
+    return ""
 
 
 async def _run_generation(
