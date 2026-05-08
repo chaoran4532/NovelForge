@@ -3,7 +3,7 @@ import re
 from typing import Any
 
 from .patches import build_patch
-from .prompts import build_continue_prompt
+from .prompts import build_continue_prompt, format_planning_constraints
 from .providers.base import GenerationProvider, ProviderResult
 from .retrieval import HybridRetriever
 from .schemas import (
@@ -11,6 +11,7 @@ from .schemas import (
     GenerationResponse,
     Patch,
     PlanningReviewResult,
+    ProposalSuggestion,
     RetrieveContextRequest,
     RetrieveContextResponse,
     TokenUsage,
@@ -41,12 +42,14 @@ async def run_continue_writing_graph(
     request_plan = build_request_plan(request)
     retrieval_request = build_retrieval_request(request, request_plan)
     retrieval_context = await retriever.retrieve(retrieval_request)
-    writer_prompt = build_continue_prompt(request, retrieval_context, request_plan)
+    planning_constraints = build_planning_constraints(retrieval_context)
+    writer_prompt = build_continue_prompt(request, retrieval_context, request_plan, planning_constraints)
     trace_payload: dict[str, Any] = {
         "request": request.model_dump(),
         "stages": [
             "Request Planner",
             "Retrieve Context",
+            "Planning Constraints",
             "Writer",
             "Planning Reviewer",
             "Patch Builder",
@@ -57,6 +60,7 @@ async def run_continue_writing_graph(
             "request": retrieval_request.model_dump(),
             "response": retrieval_context.model_dump(),
         },
+        "planning_constraints": planning_constraints,
         "writer": {
             "prompt": writer_prompt,
             "model": model,
@@ -74,6 +78,7 @@ async def run_continue_writing_graph(
         reviewer_prompt = build_planning_reviewer_prompt(
             request,
             retrieval_context,
+            planning_constraints,
             writer_result.text,
             patch,
             deterministic_findings,
@@ -180,6 +185,88 @@ def build_retrieval_request(request: GenerationRequest, request_plan: dict[str, 
     )
 
 
+CONSTRAINT_PRIORITY = {
+    "scene_beat": 0,
+    "beat": 0,
+    "scene": 1,
+    "scene_outline": 1,
+    "scene_list": 1,
+    "chapter_goal": 2,
+    "chapter_outline": 2,
+    "volume_outline": 3,
+    "world": 4,
+    "character_arc": 4,
+    "plotline": 4,
+    "series_outline": 5,
+}
+
+
+def build_planning_constraints(retrieval_context: RetrieveContextResponse) -> list[dict[str, Any]]:
+    constraints: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for asset in retrieval_context.planning_assets:
+        key = f"asset:{asset.id}"
+        if key in seen:
+            continue
+        seen.add(key)
+        constraints.append(
+            {
+                "source": "planning_assets",
+                "planning_asset_id": asset.id,
+                "asset_type": asset.asset_type,
+                "title": asset.title,
+                "file_path": asset.file_path,
+                "summary": asset.summary,
+                "depth": asset.depth,
+                "direction": asset.direction,
+                "project_name": asset.project_name,
+                "volume_no": asset.volume_no,
+                "chapter_no": asset.chapter_no,
+                "scene_no": asset.scene_no,
+                "beat_no": asset.beat_no,
+                "priority": CONSTRAINT_PRIORITY.get(asset.asset_type, 9),
+            }
+        )
+
+    for hit in retrieval_context.hits:
+        asset_type = str(hit.metadata.get("asset_type") or "")
+        if not asset_type:
+            continue
+        planning_asset_id = hit.metadata.get("planning_asset_id")
+        key = f"asset:{planning_asset_id}" if planning_asset_id else f"hit:{asset_type}:{hit.file_path}"
+        if key in seen:
+            continue
+        seen.add(key)
+        constraints.append(
+            {
+                "source": "retrieval_hits",
+                "planning_asset_id": planning_asset_id,
+                "asset_type": asset_type,
+                "title": hit.metadata.get("heading") or hit.file_path,
+                "file_path": hit.file_path,
+                "summary": hit.snippet,
+                "depth": hit.metadata.get("planning_depth"),
+                "direction": hit.metadata.get("planning_direction"),
+                "project_name": hit.metadata.get("project_name"),
+                "volume_no": hit.metadata.get("volume_no"),
+                "chapter_no": hit.metadata.get("chapter_no"),
+                "scene_no": hit.metadata.get("scene_no"),
+                "beat_no": hit.metadata.get("beat_no"),
+                "priority": CONSTRAINT_PRIORITY.get(asset_type, 9),
+            }
+        )
+
+    constraints.sort(
+        key=lambda item: (
+            int(item.get("priority") or 9),
+            int(item.get("depth") or 0),
+            str(item.get("file_path") or ""),
+        )
+    )
+    return constraints[:20]
+
+
 def deterministic_review(
     request: GenerationRequest,
     generated_text: str,
@@ -230,17 +317,21 @@ def deterministic_review(
 def build_planning_reviewer_prompt(
     request: GenerationRequest,
     retrieval_context: RetrieveContextResponse,
+    planning_constraints: list[dict[str, Any]],
     generated_text: str,
     patch: Patch,
     deterministic_findings: list[dict[str, Any]],
 ) -> list[dict[str, str]]:
-    content = f"""你是 NovelForge Planning Reviewer。检查续写是否尊重规划证据、检索上下文和补丁边界。
+    content = f"""你是 NovelForge Planning Reviewer。检查续写是否尊重章节目标、场景、beat、检索上下文和补丁边界。
 
 只返回 JSON，不要输出 Markdown 代码块。JSON schema:
-{{"status":"pass|warning|fail","summary":"一句话结论","warnings":["..."],"evidence_refs":["..."]}}
+{{"status":"pass|warning|fail","summary":"一句话结论","warnings":["..."],"evidence_refs":["..."],"proposal_suggestions":[{{"proposal_type":"planning_deviation","target_path":"可选规划文件路径","summary":"建议摘要","rationale":"为什么需要反向更新规划","risk_level":"low|medium|high","evidence_refs":["..."],"payload":{{}}}}]}}
 
 当前文件：{request.current_file}
 作者要求：{request.user_prompt.strip() or "(无)"}
+
+当前写作约束：
+{format_planning_constraints(planning_constraints)}
 
 RAG / planning context：
 {retrieval_context.packed_context or "(未检索到)"}
@@ -260,7 +351,9 @@ Deterministic reviewer findings：
 判定标准：
 - pass: 可以自动应用。
 - warning: 可以自动应用，但 response 必须透出 warnings。
-- fail: 不应自动应用；事实、规划、格式或补丁边界存在严重问题。"""
+- fail: 不应自动应用；事实、规划、格式或补丁边界存在严重问题。
+- 明确检查 Writer output 是否偏离当前 chapter_goal、scene_list / scene、scene_beat。
+- 如果正文偏离规划但可能值得保留，在 warning 或 fail 中返回 planning_deviation proposal_suggestions；不要为“缺少规划资产”本身生成 proposal_suggestions。"""
     return [
         {
             "role": "system",
@@ -297,6 +390,11 @@ def parse_planning_review(
         payload["warnings"].append("Planning reviewer returned an unsupported status.")
     model_status = status
     final_status = strongest_status(deterministic_status, model_status)
+    proposal_suggestions = proposal_suggestions_from_payload(
+        payload,
+        model_status=model_status,
+        retrieval_context=retrieval_context,
+    )
     warnings = [
         *finding_messages(deterministic_findings),
         *string_list(payload.get("warnings")),
@@ -311,6 +409,7 @@ def parse_planning_review(
         evidence_refs=dedupe_preserve_order(
             [*string_list(payload.get("evidence_refs")), *evidence_refs(retrieval_context)]
         ),
+        proposal_suggestions=proposal_suggestions,
         raw=payload,
     )
 
@@ -345,7 +444,48 @@ def build_success_response(
         token_usage=token_usage,
         retrieval_context=retrieval_context,
         planning_review=planning_review,
+        proposal_suggestions=planning_review.proposal_suggestions,
     )
+
+
+def proposal_suggestions_from_payload(
+    payload: dict[str, Any],
+    *,
+    model_status: str,
+    retrieval_context: RetrieveContextResponse,
+) -> list[ProposalSuggestion]:
+    if model_status not in {"warning", "fail"}:
+        return []
+    raw_items = payload.get("proposal_suggestions")
+    if not isinstance(raw_items, list):
+        return []
+    suggestions: list[ProposalSuggestion] = []
+    fallback_refs = evidence_refs(retrieval_context)
+    fallback_target = fallback_refs[0] if fallback_refs else None
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            continue
+        if raw_item.get("proposal_type") != "planning_deviation":
+            continue
+        evidence = string_list(raw_item.get("evidence_refs")) or fallback_refs
+        risk_level = raw_item.get("risk_level")
+        if risk_level not in {"low", "medium", "high"}:
+            risk_level = "medium"
+        payload_value = raw_item.get("payload")
+        normalized = {
+            "proposal_type": "planning_deviation",
+            "target_path": raw_item.get("target_path") or fallback_target,
+            "summary": str(raw_item.get("summary") or "建议检查正文与规划的偏离。"),
+            "rationale": str(raw_item.get("rationale") or ""),
+            "risk_level": risk_level,
+            "evidence_refs": evidence,
+            "payload": payload_value if isinstance(payload_value, dict) else {},
+        }
+        try:
+            suggestions.append(ProposalSuggestion.model_validate(normalized))
+        except Exception:
+            continue
+    return suggestions
 
 
 def combine_token_usage(writer_usage: dict, reviewer_usage: dict) -> TokenUsage:

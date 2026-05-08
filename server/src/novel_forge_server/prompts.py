@@ -1,3 +1,5 @@
+from typing import Any
+
 from .schemas import GenerationRequest, RetrieveContextResponse
 
 
@@ -11,6 +13,7 @@ def build_continue_prompt(
     request: GenerationRequest,
     retrieval_context: RetrieveContextResponse | None = None,
     request_plan: dict | None = None,
+    planning_constraints: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
     user_prompt = request.user_prompt.strip() or "请基于当前上下文自然续写一小段。"
     rag_context = retrieval_context.packed_context if retrieval_context and retrieval_context.packed_context else "(未检索到)"
@@ -28,6 +31,7 @@ def build_continue_prompt(
     request_plan_text = ""
     if request_plan:
         request_plan_text = "\n".join(f"- {key}: {value}" for key, value in request_plan.items() if value)
+    planning_constraint_text = format_planning_constraints(planning_constraints or [])
     content = f"""任务：续写当前章节。
 
 当前文件：{request.current_file}
@@ -38,6 +42,9 @@ Request Planner：
 
 RAG / planning context：
 {rag_context}
+
+当前写作约束：
+{planning_constraint_text}
 
 Planning Assets：
 {chr(10).join(planning_assets) if planning_assets else "(未检索到章节目标、场景或 beat 规划)"}
@@ -53,6 +60,8 @@ Top Hits：
 
 写作要求：
 - 延续当前语气、节奏和人物状态。
+- 优先服从当前 scene beat、场景列表和章节目标；再参考卷纲、世界观、人物弧光和情节线。
+- 如果作者要求与规划冲突，优先满足作者要求，但不要静默改写规划事实或把偏离包装成既定设定。
 - 使用 planning assets 和检索证据维持目标、人物动机、世界观约束和连续性。
 - 不要总结，不要解释。
 - 不要主动添加过密的 [[双链]] 标注。
@@ -93,3 +102,30 @@ def build_messages(request: GenerationRequest) -> list[dict[str, str]]:
     if request.mode == "rewrite":
         return build_rewrite_prompt(request)
     return build_continue_prompt(request)
+
+
+def format_planning_constraints(planning_constraints: list[dict[str, Any]]) -> str:
+    if not planning_constraints:
+        return "(未提取到结构化章节目标、场景或 beat 约束)"
+    lines: list[str] = []
+    for item in planning_constraints[:12]:
+        asset_type = item.get("asset_type") or "unknown"
+        title = item.get("title") or item.get("file_path") or "(未命名)"
+        file_path = item.get("file_path") or "(无路径)"
+        location_parts = []
+        for key, label in (
+            ("volume_no", "卷"),
+            ("chapter_no", "章"),
+            ("scene_no", "场景"),
+            ("beat_no", "beat"),
+        ):
+            value = item.get(key)
+            if value is not None:
+                location_parts.append(f"{label}{value}")
+        location = f" [{', '.join(location_parts)}]" if location_parts else ""
+        summary = str(item.get("summary") or "").strip()
+        line = f"- [{asset_type}]{location} {title} ({file_path})"
+        if summary:
+            line = f"{line}: {summary}"
+        lines.append(line)
+    return "\n".join(lines)

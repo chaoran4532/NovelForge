@@ -64,6 +64,7 @@ export interface GenerationResponse {
   token_usage: TokenUsage;
   retrieval_context?: RetrieveContextResponse | null;
   planning_review?: PlanningReviewResult | null;
+  proposal_suggestions: ProposalSuggestion[];
 }
 
 export interface TokenUsage {
@@ -78,7 +79,18 @@ export interface PlanningReviewResult {
   summary: string;
   warnings: string[];
   evidence_refs: string[];
+  proposal_suggestions: ProposalSuggestion[];
   raw?: Record<string, unknown> | string | null;
+}
+
+export interface ProposalSuggestion {
+  proposal_type: "planning_deviation";
+  target_path?: string | null;
+  summary: string;
+  rationale: string;
+  risk_level: "low" | "medium" | "high";
+  evidence_refs: string[];
+  payload: Record<string, unknown>;
 }
 
 export type AuthorizationDecision = "allow_once" | "allow_session" | "deny";

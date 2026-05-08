@@ -12,6 +12,7 @@ ChatRole = Literal["user", "assistant"]
 AgentActionType = Literal["modify_file", "create_file", "create_folder", "delete_file"]
 ActionRisk = Literal["low", "medium", "high"]
 SyncFileEvent = Literal["upsert", "delete"]
+ProposalType = Literal["planning_deviation"]
 
 
 class CursorPosition(BaseModel):
@@ -80,7 +81,18 @@ class PlanningReviewResult(BaseModel):
     summary: str = ""
     warnings: list[str] = Field(default_factory=list)
     evidence_refs: list[str] = Field(default_factory=list)
+    proposal_suggestions: list["ProposalSuggestion"] = Field(default_factory=list)
     raw: dict | str | None = None
+
+
+class ProposalSuggestion(BaseModel):
+    proposal_type: ProposalType
+    target_path: str | None = None
+    summary: str
+    rationale: str = ""
+    risk_level: ActionRisk = "medium"
+    evidence_refs: list[str] = Field(default_factory=list)
+    payload: dict = Field(default_factory=dict)
 
 
 class GenerationResponse(BaseModel):
@@ -94,6 +106,7 @@ class GenerationResponse(BaseModel):
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
     retrieval_context: "RetrieveContextResponse | None" = None
     planning_review: PlanningReviewResult | None = None
+    proposal_suggestions: list[ProposalSuggestion] = Field(default_factory=list)
 
 
 class TraceGetRequest(BaseModel):

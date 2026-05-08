@@ -4,13 +4,13 @@
 
 ## 当前结论
 
-架构文档中的步骤 8：
+架构文档中的步骤 9：
 
 ```text
-ContinueWritingGraph + Planning Reviewer + trace 跑通
+章节目标 / 场景 / beat 到正文生成闭环增强
 ```
 
-当前已经完成端到端 MVP 闭环。
+当前已经完成续写闭环增强切片。
 
 已落地内容：
 
@@ -26,8 +26,10 @@ ContinueWritingGraph + Planning Reviewer + trace 跑通
 - `/search_vector`：按语义执行 ChromaDB 向量检索，返回 chunk、路径、行号、distance、score、metadata 和 matched entities。
 - `/retrieve/context`：Hybrid RAG 调试接口，组合 Planning Asset、graph、FTS5/BM25 和 ChromaDB 向量召回，返回 packed context、hits、sections、planning assets 和 warnings。
 - `/agent/chat`：每轮自动注入 Hybrid RAG packed context，并在 trace 中保存 retrieval context 和 prompt。
-- `/generate mode=continue`：已接入 ContinueWritingGraph，执行 Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
+- `/generate mode=continue`：已接入 ContinueWritingGraph，执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
+- Planning Constraints：从 Hybrid RAG 的 planning assets 和 top hits 中提取章节目标、场景列表、scene beat 等结构化约束，并单独注入 Writer / Planning Reviewer prompt。
 - Planning Reviewer：确定性检查 + 同模型轻量 JSON reviewer；`warning` 保持 `patch.auto_apply=true`，`fail` 或非法 JSON 返回 `partial_success` 且 `patch.auto_apply=false`。
+- `proposal_suggestions`：正文偏离规划时返回最小 `planning_deviation` 建议；只进入 response 和 trace，不写 vault / SQLite。
 - 中文关键词：同步时生成 2/3 字 n-gram 增强 token，可命中 `秘火`、`玄铁令` 等连续中文短词。
 - 插件命令：`NovelForge: Sync SQLite Index`。
 - Chat 面板工具栏入口：数据库按钮。
@@ -107,11 +109,21 @@ ContinueWritingGraph + Planning Reviewer + trace 跑通
 | 架构目标 | 当前状态 |
 | --- | --- |
 | `/generate continue` 接入 ContinueWritingGraph | 已实现，`/rewrite` 不变 |
-| Writer prompt 注入 RAG / planning context | 已实现，包含 packed context、planning assets、top hits、当前文件和附近正文 |
+| Writer prompt 注入 RAG / planning context | 已实现，包含 packed context、planning constraints、planning assets、top hits、当前文件和附近正文 |
 | Planning Reviewer | 已实现，确定性检查 + 同模型 JSON reviewer |
 | `pass` / `warning` / `fail` 行为 | 已实现，fail 或非法 JSON 返回 `partial_success` 且禁用 auto apply |
 | trace 可审计 | 已实现，记录 request、retrieval、writer、reviewer、patch、final response |
 | Obsidian_test 覆盖 | 已实现，测试同步样例库并断言 trace 中包含 planning evidence、Hybrid RAG context 和 reviewer 结果 |
+
+## 步骤 9 验收对照
+
+| 架构目标 | 当前状态 |
+| --- | --- |
+| 章节目标 / 场景 / beat 直接约束正文生成 | 已实现，ContinueWritingGraph 提取 `planning_constraints` 并注入 Writer prompt |
+| Planning Reviewer 检查段落是否偏离规划 | 已实现，Reviewer prompt 明确检查 chapter_goal、scene_list / scene 和 scene_beat |
+| trace 记录上游规划证据 | 已实现，trace 记录 retrieval response、`planning_constraints`、reviewer prompt 和 planning review |
+| 正文偏离规划 warning / proposal 入口 | 已实现最小入口：`proposal_suggestions` 仅返回 `planning_deviation`，不写 vault / SQLite |
+| Obsidian_test 覆盖 | 已实现，样例 beat 包含偏离约束，并有集成测试断言 planning constraints 与 proposal suggestion |
 
 ## 当前限制
 
@@ -131,14 +143,14 @@ ContinueWritingGraph + Planning Reviewer + trace 跑通
 - `/generate continue` 目前是本地确定性 orchestrator，不引入 LangGraph。
 - Planning Reviewer 是轻量审阅，不等同完整 Consistency Reviewer。
 - 缺少章节目标 / 场景 / beat 时不阻断续写，只返回 warnings 并进入 trace。
-- 完整 proposal、Auto Linker、facts 时间线、正文反向 reconcile 仍未实现。
+- 完整 proposal 存储、Auto Linker、facts 时间线、正文反向 reconcile 仍未实现；当前只有 response / trace 级 `proposal_suggestions`。
 - 会话授权只保存在插件内存中。
 
 ## 下一阶段优先级
 
-1. 章节目标 / 场景 / beat 到正文生成闭环增强。
-2. 规划类 Agent Workflow：`/planning/expand` 和 `/planning/reconcile`。
-3. Proposal 机制：新实体、新事实、新关系先进入待确认。
+1. 规划类 Agent Workflow：`/planning/expand` 和 `/planning/reconcile`。
+2. Proposal 机制：新实体、新事实、新关系先进入待确认。
+3. Auto Linker、facts 时间线和正文反向 reconcile。
 
 ## 验证记录
 
@@ -151,5 +163,5 @@ cd plugin && npm run build
 
 结果：
 
-- 后端测试：`41 passed, 1 skipped`。
+- 后端测试：`43 passed, 1 skipped`。
 - 插件构建：TypeScript 检查和 esbuild production build 成功。

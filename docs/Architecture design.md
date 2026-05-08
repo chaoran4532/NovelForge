@@ -2929,6 +2929,8 @@ trace 记录上游规划证据
 正文反向更新规划 proposal 的最小入口
 ```
 
+当前状态：已完成续写闭环增强切片。`/generate mode=continue` 仍使用本地确定性 ContinueWritingGraph，不新增 `/planning/expand`，也不落地完整 Proposal 存储。Graph 在 Retrieve Context 后新增 Planning Constraints 阶段，从 Hybrid RAG 的 planning assets 和 top hits 中提取 chapter_goal、scene_list / scene、scene_beat 等结构化约束，并单独注入 Writer 与 Planning Reviewer prompt。Trace 已记录 `planning_constraints`。Planning Reviewer JSON 支持最小 `proposal_suggestions`，当前只接受 `planning_deviation`，用于正文偏离规划时在 response / trace 中返回反向更新规划建议；后端不会直接写 vault 或 SQLite。
+
 ---
 
 ### Phase 10：规划类 Agent Workflow

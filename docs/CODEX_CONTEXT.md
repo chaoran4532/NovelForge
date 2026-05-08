@@ -12,30 +12,31 @@
 
 ## 当前阶段
 
-架构文档中的步骤 8 已完成：
-
-```text
-ContinueWritingGraph + Planning Reviewer + trace 跑通
-```
-
-已完成的主链路：
-
-- `/generate mode=continue` 接入本地确定性 ContinueWritingGraph。
-- ContinueWritingGraph 执行 Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
-- Writer prompt 已注入 Hybrid RAG packed context、planning assets、top hits、当前文件、光标附近正文和用户 prompt。
-- Planning Reviewer 已包含确定性检查和同模型轻量 JSON reviewer。
-- `pass` / `warning` 返回可自动应用的 insert patch；`fail` 或 reviewer JSON 不可解析时返回 `partial_success`，并设置 `patch.auto_apply=false`。
-- Trace 已记录 request、retrieval、writer、reviewer、patch 和 final response。
-- Agent Chat 和 `/generate continue` 已消费 Hybrid RAG。
-- Agent Chat 前端已支持用户模式 / 开发模式切换；开发模式会在 `/agent/chat` 完成后读取 `/trace/get`，可视化展示 request、retrieval、prompt、provider result、response 和原始 trace JSON。
-
-下一阶段优先做步骤 9：
+架构文档中的步骤 9 已完成：
 
 ```text
 章节目标 / 场景 / beat 到正文生成闭环增强
 ```
 
-步骤 9 的目标是让章节目标、场景列表和 scene beat 更直接地约束段落生成，并为正文偏离规划提供 warning / proposal 的最小入口。
+已完成的主链路：
+
+- `/generate mode=continue` 接入本地确定性 ContinueWritingGraph。
+- ContinueWritingGraph 执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
+- Writer prompt 已注入 Hybrid RAG packed context、planning constraints、planning assets、top hits、当前文件、光标附近正文和用户 prompt。
+- Planning Reviewer 已包含确定性检查和同模型轻量 JSON reviewer，并明确检查 chapter_goal、scene_list / scene 和 scene_beat 偏离。
+- `pass` / `warning` 返回可自动应用的 insert patch；`fail` 或 reviewer JSON 不可解析时返回 `partial_success`，并设置 `patch.auto_apply=false`。
+- Trace 已记录 request、retrieval、planning constraints、writer、reviewer、patch 和 final response。
+- 正文偏离规划时，`/generate continue` 可返回 response / trace 级 `planning_deviation` proposal suggestion；当前不写 vault / SQLite。
+- Agent Chat 和 `/generate continue` 已消费 Hybrid RAG。
+- Agent Chat 前端已支持用户模式 / 开发模式切换；开发模式会在 `/agent/chat` 完成后读取 `/trace/get`，可视化展示 request、retrieval、prompt、provider result、response 和原始 trace JSON。
+
+下一阶段优先做步骤 10：
+
+```text
+规划类 Agent Workflow：/planning/expand 和 /planning/reconcile
+```
+
+步骤 10 的目标是把章节目标拆场景、场景拆 beat、规划 reconcile 等能力从续写闭环中独立成规划类 Agent Workflow。
 
 ## 核心不变量
 
@@ -85,6 +86,8 @@ ContinueWritingGraph + Planning Reviewer + trace 跑通
 - Trace 查询已跑通：`/trace/get`。
 - 插件端 dirty 队列、同步入口、数据库按钮、用户模式 RAG debug panel 和开发模式 trace viewer 已存在。
 - Agent Chat 的文件哈希仍保留在请求协议和 action 写入校验中，但不会注入给模型看的 Agent prompt。
+- ContinueWritingGraph 已提取 `planning_constraints`，让 chapter_goal、scene_list 和 scene_beat 直接约束 Writer / Reviewer。
+- `/generate continue` 已有最小 `proposal_suggestions` 入口，用于记录正文偏离规划的 `planning_deviation` 建议。
 
 ## 当前限制
 
@@ -92,7 +95,7 @@ ContinueWritingGraph + Planning Reviewer + trace 跑通
 - Planning edge indexing 优先使用规划文件正文 `[[ ]]`、可选 frontmatter 和保守层级推断，暂不做 LLM 推断边。
 - 正文 chunk 与章节目标 / beat 的关联仍依赖最低限度 metadata 或路径/标题推断。
 - Planning Reviewer 是轻量审阅，不等同完整 Consistency Reviewer。
-- 完整 proposal、Auto Linker、facts 时间线、正文反向 reconcile 尚未实现。
+- 完整 proposal 存储、Auto Linker、facts 时间线、正文反向 reconcile 尚未实现。
 - `/agent/chat` 仍是一次性 HTTP JSON 响应，不是真流式。
 - 开发模式第一版不是实时流式，只展示请求完成后已经保存的 trace。
 - Agent JSON 仍依赖模型遵守协议。
@@ -100,12 +103,11 @@ ContinueWritingGraph + Planning Reviewer + trace 跑通
 
 ## 下一步开发默认方向
 
-优先围绕步骤 9 实现最小闭环增强：
+优先围绕步骤 10 实现规划类 Agent Workflow：
 
-- 强化章节目标、场景列表、scene beat 到正文生成的上下文选择和 prompt 注入。
-- 让 Planning Reviewer 明确检查生成段落是否偏离 chapter_goal / scene / beat。
-- 在 trace 中记录上游规划证据、reviewer 结论和偏离原因。
-- 为正文偏离规划预留 warning / proposal 的最小接口，但不提前实现完整 Proposal 系统。
+- 增加 `/planning/expand`，支持章节目标拆场景、场景拆 beat。
+- 增加 `/planning/reconcile`，对比正文与规划资产，生成偏离报告或 proposal 建议。
+- 继续保持 Markdown 为主事实源，规划类输出先走 patch / action / proposal 建议，不直接污染正式库。
 
 ## 常用验证命令
 
@@ -128,7 +130,7 @@ cd server && uv run uvicorn novel_forge_server.main:app --reload --host 127.0.0.
 ```
 
 ## 更新规则
-
+- 代码完成后，在Obsidian_test文件夹下进行测试样例的生成和测试。
 - 每完成一个阶段，更新本文件的“当前阶段”和“当前实现摘要”。
 - 详细进度、验收对照和测试记录继续写入 `docs/IMPLEMENTATION_PLAN.md`。
 - API 行为变化写入 `docs/API.md`。

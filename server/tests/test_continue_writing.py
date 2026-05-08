@@ -15,7 +15,7 @@ CURRENT_FILE = "05_正文/第01卷/第001章.md"
 
 class FakeOpenAIProvider:
     calls: list[list[dict[str, str]]] = []
-    reviewer_text = '{"status":"pass","summary":"规划检查通过。","warnings":[],"evidence_refs":["04_章节规划/第01卷/第001章.md"]}'
+    reviewer_text = '{"status":"pass","summary":"规划检查通过。","warnings":[],"evidence_refs":["04_章节规划/第01卷/第001章.md"],"proposal_suggestions":[]}'
     writer_text = "沈照屏住呼吸，玄铁令在掌心低鸣，秘火映出墙缝里更深的一道旧痕。"
 
     def __init__(self, *, api_key: str | None, base_url: str | None = None):
@@ -49,7 +49,7 @@ def reset_fake_provider(writer_text: str | None = None, reviewer_text: str | Non
     FakeOpenAIProvider.writer_text = writer_text or "沈照屏住呼吸，玄铁令在掌心低鸣，秘火映出墙缝里更深的一道旧痕。"
     FakeOpenAIProvider.reviewer_text = (
         reviewer_text
-        or '{"status":"pass","summary":"规划检查通过。","warnings":[],"evidence_refs":["04_章节规划/第01卷/第001章.md"]}'
+        or '{"status":"pass","summary":"规划检查通过。","warnings":[],"evidence_refs":["04_章节规划/第01卷/第001章.md"],"proposal_suggestions":[]}'
     )
 
 
@@ -136,15 +136,21 @@ def test_generate_continue_runs_graph_retrieval_writer_reviewer_and_trace(tmp_pa
         assert payload["patch"]["auto_apply"] is True
         assert payload["retrieval_context"]["packed_context"]
         assert payload["planning_review"]["status"] == "pass"
+        assert payload["proposal_suggestions"] == []
         assert payload["token_usage"]["raw"]["writer"]["total_tokens"] == 30
         assert payload["token_usage"]["raw"]["reviewer"]["total_tokens"] == 7
         assert len(FakeOpenAIProvider.calls) == 2
         assert "RAG / planning context" in FakeOpenAIProvider.calls[0][1]["content"]
+        assert "当前写作约束" in FakeOpenAIProvider.calls[0][1]["content"]
         assert "目标：让" in FakeOpenAIProvider.calls[0][1]["content"]
+        assert "Beat：玄铁令低鸣" in FakeOpenAIProvider.calls[0][1]["content"]
+        assert "当前写作约束" in FakeOpenAIProvider.calls[1][1]["content"]
 
         trace = json.loads((tmp_path / "traces" / "continue-graph-1.json").read_text(encoding="utf-8"))
         assert trace["request_planner"]["intent"] == "continue_writing"
         assert trace["retrieval"]["response"]["packed_context"]
+        assert any(item["asset_type"] == "chapter_goal" for item in trace["planning_constraints"])
+        assert any(item["asset_type"] == "scene_beat" for item in trace["planning_constraints"])
         assert trace["writer"]["prompt"]
         assert trace["writer"]["result"]["text"] == FakeOpenAIProvider.writer_text
         assert trace["planning_reviewer"]["planning_review"]["status"] == "pass"
@@ -183,6 +189,7 @@ def test_continue_missing_chapter_goal_or_beat_warns_without_blocking(tmp_path, 
         assert payload["patch"]["auto_apply"] is True
         assert any("No chapter goal" in warning for warning in payload["warnings"])
         assert any("No scene or beat" in warning for warning in payload["warnings"])
+        assert payload["proposal_suggestions"] == []
         trace = (tmp_path / "traces" / "missing-planning.json").read_text(encoding="utf-8")
         assert "missing_chapter_goal" in trace
         assert "missing_scene_or_beat" in trace
@@ -192,7 +199,26 @@ def test_continue_missing_chapter_goal_or_beat_warns_without_blocking(tmp_path, 
 
 def test_reviewer_warning_keeps_patch_auto_apply(tmp_path, monkeypatch):
     reset_fake_provider(
-        reviewer_text='{"status":"warning","summary":"有轻微规划缺口。","warnings":["需要留意暗门线索。"],"evidence_refs":["04_章节规划/第01卷/第001章.md"]}'
+        reviewer_text=json.dumps(
+            {
+                "status": "warning",
+                "summary": "有轻微规划偏离。",
+                "warnings": ["需要留意暗门线索。"],
+                "evidence_refs": ["04_章节规划/第01卷/第001章.md"],
+                "proposal_suggestions": [
+                    {
+                        "proposal_type": "planning_deviation",
+                        "target_path": "04_章节规划/第01卷/第001章.md",
+                        "summary": "建议补充暗门线索进入章节目标。",
+                        "rationale": "续写把暗门线索提前为本章明确转折。",
+                        "risk_level": "medium",
+                        "evidence_refs": ["04_章节规划/第01卷/第001章.md"],
+                        "payload": {"suggested_update": "补充暗门线索"},
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
     )
     import novel_forge_server.main as main_module
 
@@ -208,6 +234,9 @@ def test_reviewer_warning_keeps_patch_auto_apply(tmp_path, monkeypatch):
         assert payload["planning_review"]["status"] == "warning"
         assert payload["patch"]["auto_apply"] is True
         assert "需要留意暗门线索。" in payload["warnings"]
+        assert payload["proposal_suggestions"][0]["proposal_type"] == "planning_deviation"
+        assert payload["proposal_suggestions"][0]["target_path"] == "04_章节规划/第01卷/第001章.md"
+        assert payload["planning_review"]["proposal_suggestions"] == payload["proposal_suggestions"]
     finally:
         app.dependency_overrides.clear()
 
@@ -222,12 +251,31 @@ def test_reviewer_fail_or_invalid_json_returns_partial_success_preview(tmp_path,
         sync_full_planning(client)
 
         reset_fake_provider(
-            reviewer_text='{"status":"fail","summary":"偏离章节目标。","warnings":["偏离规划。"],"evidence_refs":[]}'
+            reviewer_text=json.dumps(
+                {
+                    "status": "fail",
+                    "summary": "偏离章节目标。",
+                    "warnings": ["偏离规划。"],
+                    "evidence_refs": [],
+                    "proposal_suggestions": [
+                        {
+                            "proposal_type": "planning_deviation",
+                            "summary": "建议反向更新章节目标。",
+                            "rationale": "续写引入了规划中没有的转折。",
+                            "risk_level": "high",
+                            "evidence_refs": ["04_章节规划/第01卷/第001章.md"],
+                            "payload": {"deviation": "new_turn"},
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
         )
         fail_payload = client.post("/generate", json=generation_request("review-fail")).json()
         assert fail_payload["status"] == "partial_success"
         assert fail_payload["patch"]["auto_apply"] is False
         assert fail_payload["planning_review"]["status"] == "fail"
+        assert fail_payload["proposal_suggestions"][0]["risk_level"] == "high"
 
         reset_fake_provider(reviewer_text="这不是 JSON")
         invalid_payload = client.post("/generate", json=generation_request("review-invalid")).json()
@@ -235,6 +283,7 @@ def test_reviewer_fail_or_invalid_json_returns_partial_success_preview(tmp_path,
         assert invalid_payload["patch"]["auto_apply"] is False
         assert invalid_payload["planning_review"]["status"] == "fail"
         assert any("invalid JSON" in warning for warning in invalid_payload["warnings"])
+        assert invalid_payload["proposal_suggestions"] == []
     finally:
         app.dependency_overrides.clear()
 
@@ -262,6 +311,7 @@ def test_rewrite_endpoint_keeps_existing_generation_flow(tmp_path, monkeypatch):
         assert payload["patch"]["operations"][0]["type"] == "replace_range"
         assert payload["retrieval_context"] is None
         assert payload["planning_review"] is None
+        assert payload["proposal_suggestions"] == []
         assert len(FakeOpenAIProvider.calls) == 1
         assert "RAG / planning context" not in FakeOpenAIProvider.calls[0][1]["content"]
     finally:
@@ -336,5 +386,82 @@ def test_obsidian_test_generate_continue_trace_includes_rag_planning_and_reviewe
         assert any("vector" in hit["sources"] for hit in trace["retrieval"]["response"]["hits"])
         assert any("04_章节规划" in ref for ref in trace["planning_reviewer"]["planning_review"]["evidence_refs"])
         assert trace["planning_reviewer"]["planning_review"]["status"] in {"pass", "warning"}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_obsidian_test_planning_deviation_returns_proposal_suggestion(tmp_path, monkeypatch):
+    reset_fake_provider(
+        writer_text="顾砚忽然从沙丘后现身，把沈照手里的玄铁令按回雨水里。",
+        reviewer_text=json.dumps(
+            {
+                "status": "warning",
+                "summary": "续写偏离当前 beat。",
+                "warnings": ["续写引入顾砚并转场到沙丘，偏离当前 beat 约束。"],
+                "evidence_refs": ["04_章节规划/第01卷/第001章_场景01_beat01.md"],
+                "proposal_suggestions": [
+                    {
+                        "proposal_type": "planning_deviation",
+                        "target_path": "04_章节规划/第01卷/第001章_场景01_beat01.md",
+                        "summary": "建议确认是否把顾砚提前出场纳入当前 beat。",
+                        "rationale": "Obsidian_test 样例 beat 明确要求不引入顾砚且不转场到沙丘。",
+                        "risk_level": "medium",
+                        "evidence_refs": ["04_章节规划/第01卷/第001章_场景01_beat01.md"],
+                        "payload": {"deviation": "introduced_gu_yan_and_desert_transition"},
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    sample_root = repo_root / "Obsidian_test"
+    markdown_files = sorted(sample_root.rglob("*.md"))
+    assert markdown_files
+
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FakeOpenAIProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        files = []
+        for file_path in markdown_files:
+            content = file_path.read_text(encoding="utf-8")
+            files.append(
+                {
+                    "path": file_path.relative_to(sample_root).as_posix(),
+                    "content": content,
+                    "content_hash": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                    "event": "upsert",
+                }
+            )
+        sync_response = client.post(
+            "/sync/apply",
+            json={"request_id": "obsidian-deviation-sync", "vault_id": "Obsidian_test", "files": files},
+        )
+        assert sync_response.status_code == 200
+
+        draft = sample_root / CURRENT_FILE
+        request = generation_request("obsidian-planning-deviation")
+        request["nearby_text"] = draft.read_text(encoding="utf-8")[-1200:]
+        payload = client.post("/generate", json=request).json()
+
+        assert payload["status"] == "success"
+        assert payload["patch"]["auto_apply"] is True
+        assert payload["proposal_suggestions"][0]["proposal_type"] == "planning_deviation"
+        assert payload["proposal_suggestions"][0]["target_path"] == (
+            "04_章节规划/第01卷/第001章_场景01_beat01.md"
+        )
+        assert "顾砚" in payload["proposal_suggestions"][0]["rationale"]
+
+        trace = json.loads((tmp_path / "traces" / "obsidian-planning-deviation.json").read_text(encoding="utf-8"))
+        assert trace["planning_constraints"]
+        assert any(
+            item["file_path"] == "04_章节规划/第01卷/第001章_场景01_beat01.md"
+            and "不引入顾砚" in (item.get("summary") or "")
+            for item in trace["planning_constraints"]
+        )
+        assert trace["final_response"]["proposal_suggestions"][0]["proposal_type"] == "planning_deviation"
     finally:
         app.dependency_overrides.clear()
