@@ -6,6 +6,7 @@ from .config import Settings, get_settings
 from .continue_writing import run_continue_writing_graph
 from .index_store import SQLiteIndexStore
 from .patches import build_patch
+from .planning_workflow import run_planning_expand_workflow, run_planning_reconcile_workflow
 from .prompts import build_messages
 from .providers import OpenAIProvider
 from .retrieval import HybridRetriever
@@ -18,6 +19,9 @@ from .schemas import (
     GenerationResponse,
     PlanningContextRequest,
     PlanningContextResponse,
+    PlanningExpandRequest,
+    PlanningReconcileRequest,
+    PlanningWorkflowResponse,
     RetrieveContextRequest,
     RetrieveContextResponse,
     SyncApplyResponse,
@@ -230,6 +234,46 @@ async def retrieve_context(
         trace_id=request.request_id,
     )
     return response
+
+
+@app.post("/planning/expand", response_model=PlanningWorkflowResponse, dependencies=[Depends(require_api_key)])
+async def planning_expand(
+    request: PlanningExpandRequest,
+    app_settings: Settings = Depends(get_settings),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> PlanningWorkflowResponse:
+    provider = OpenAIProvider(
+        api_key=app_settings.openai_api_key,
+        base_url=app_settings.openai_base_url,
+    )
+    return await run_planning_expand_workflow(
+        request,
+        provider=provider,
+        retriever=build_hybrid_retriever(app_settings),
+        model=app_settings.openai_model,
+        max_output_tokens=request.max_output_tokens or app_settings.max_output_tokens,
+        trace_store=trace_store,
+    )
+
+
+@app.post("/planning/reconcile", response_model=PlanningWorkflowResponse, dependencies=[Depends(require_api_key)])
+async def planning_reconcile(
+    request: PlanningReconcileRequest,
+    app_settings: Settings = Depends(get_settings),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> PlanningWorkflowResponse:
+    provider = OpenAIProvider(
+        api_key=app_settings.openai_api_key,
+        base_url=app_settings.openai_base_url,
+    )
+    return await run_planning_reconcile_workflow(
+        request,
+        provider=provider,
+        retriever=build_hybrid_retriever(app_settings),
+        model=app_settings.openai_model,
+        max_output_tokens=request.max_output_tokens or app_settings.max_output_tokens,
+        trace_store=trace_store,
+    )
 
 
 @app.post("/generate", response_model=GenerationResponse, dependencies=[Depends(require_api_key)])

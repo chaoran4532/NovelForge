@@ -12,10 +12,10 @@
 
 ## 当前阶段
 
-架构文档中的步骤 9 已完成：
+架构文档中的步骤 10 已完成：
 
 ```text
-章节目标 / 场景 / beat 到正文生成闭环增强
+规划类 Agent Workflow：/planning/expand 和 /planning/reconcile
 ```
 
 已完成的主链路：
@@ -27,16 +27,19 @@
 - `pass` / `warning` 返回可自动应用的 insert patch；`fail` 或 reviewer JSON 不可解析时返回 `partial_success`，并设置 `patch.auto_apply=false`。
 - Trace 已记录 request、retrieval、planning constraints、writer、reviewer、patch 和 final response。
 - 正文偏离规划时，`/generate continue` 可返回 response / trace 级 `planning_deviation` proposal suggestion；当前不写 vault / SQLite。
+- `/planning/expand` 已支持章节目标拆场景列表、场景列表拆 scene beat，返回待授权 actions。
+- `/planning/reconcile` 已支持正文与规划对比，返回规划文件 action 或 `planning_deviation` suggestion。
 - Agent Chat 和 `/generate continue` 已消费 Hybrid RAG。
+- Agent Chat 已支持 `/expand scenes`、`/expand beats`、`/reconcile` slash 命令触发规划 workflow，并复用现有工具卡片授权流程。
 - Agent Chat 前端已支持用户模式 / 开发模式切换；开发模式会在 `/agent/chat` 完成后读取 `/trace/get`，可视化展示 request、retrieval、prompt、provider result、response 和原始 trace JSON。
 
-下一阶段优先做步骤 10：
+下一阶段优先做步骤 11：
 
 ```text
-规划类 Agent Workflow：/planning/expand 和 /planning/reconcile
+Proposal 机制：新实体、新事实、新关系先进入待确认
 ```
 
-步骤 10 的目标是把章节目标拆场景、场景拆 beat、规划 reconcile 等能力从续写闭环中独立成规划类 Agent Workflow。
+步骤 11 的目标是把 response / trace 级 proposal suggestions 落地为可列表、可接纳、可拒绝的 proposal 管理机制。
 
 ## 核心不变量
 
@@ -88,6 +91,7 @@
 - Agent Chat 的文件哈希仍保留在请求协议和 action 写入校验中，但不会注入给模型看的 Agent prompt。
 - ContinueWritingGraph 已提取 `planning_constraints`，让 chapter_goal、scene_list 和 scene_beat 直接约束 Writer / Reviewer。
 - `/generate continue` 已有最小 `proposal_suggestions` 入口，用于记录正文偏离规划的 `planning_deviation` 建议。
+- 规划 workflow 已跑通：`/planning/expand`、`/planning/reconcile` 和 Agent Chat slash 命令。
 
 ## 当前限制
 
@@ -95,7 +99,7 @@
 - Planning edge indexing 优先使用规划文件正文 `[[ ]]`、可选 frontmatter 和保守层级推断，暂不做 LLM 推断边。
 - 正文 chunk 与章节目标 / beat 的关联仍依赖最低限度 metadata 或路径/标题推断。
 - Planning Reviewer 是轻量审阅，不等同完整 Consistency Reviewer。
-- 完整 proposal 存储、Auto Linker、facts 时间线、正文反向 reconcile 尚未实现。
+- 完整 proposal 存储、Auto Linker、facts 时间线和完整 Consistency Reviewer 尚未实现。
 - `/agent/chat` 仍是一次性 HTTP JSON 响应，不是真流式。
 - 开发模式第一版不是实时流式，只展示请求完成后已经保存的 trace。
 - Agent JSON 仍依赖模型遵守协议。
@@ -103,11 +107,11 @@
 
 ## 下一步开发默认方向
 
-优先围绕步骤 10 实现规划类 Agent Workflow：
+优先围绕步骤 11 实现 Proposal 机制：
 
-- 增加 `/planning/expand`，支持章节目标拆场景、场景拆 beat。
-- 增加 `/planning/reconcile`，对比正文与规划资产，生成偏离报告或 proposal 建议。
-- 继续保持 Markdown 为主事实源，规划类输出先走 patch / action / proposal 建议，不直接污染正式库。
+- 增加 proposal 持久化、列表、接纳和拒绝接口。
+- 让新实体、新事实、新关系和规划偏离建议进入待确认状态。
+- 继续保持 Markdown 为主事实源，接纳 proposal 后才生成正式 patch / action。
 
 ## 常用验证命令
 

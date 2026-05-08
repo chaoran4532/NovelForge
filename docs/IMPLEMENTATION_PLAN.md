@@ -4,13 +4,13 @@
 
 ## 当前结论
 
-架构文档中的步骤 9：
+架构文档中的步骤 10：
 
 ```text
-章节目标 / 场景 / beat 到正文生成闭环增强
+规划类 Agent Workflow：/planning/expand 和 /planning/reconcile
 ```
 
-当前已经完成续写闭环增强切片。
+当前已经完成规划类 Agent Workflow 最小闭环。
 
 已落地内容：
 
@@ -26,6 +26,8 @@
 - `/search_vector`：按语义执行 ChromaDB 向量检索，返回 chunk、路径、行号、distance、score、metadata 和 matched entities。
 - `/retrieve/context`：Hybrid RAG 调试接口，组合 Planning Asset、graph、FTS5/BM25 和 ChromaDB 向量召回，返回 packed context、hits、sections、planning assets 和 warnings。
 - `/agent/chat`：每轮自动注入 Hybrid RAG packed context，并在 trace 中保存 retrieval context 和 prompt。
+- `/planning/expand`：LLM 驱动的规划扩展 workflow，支持 `chapter_to_scene_list` 和 `scene_list_to_beats`，返回待授权 `AgentFileAction`。
+- `/planning/reconcile`：LLM 驱动的规划 reconcile workflow，对比正文与上游规划，返回规划文件 action 或 `planning_deviation` suggestion。
 - `/generate mode=continue`：已接入 ContinueWritingGraph，执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
 - Planning Constraints：从 Hybrid RAG 的 planning assets 和 top hits 中提取章节目标、场景列表、scene beat 等结构化约束，并单独注入 Writer / Planning Reviewer prompt。
 - Planning Reviewer：确定性检查 + 同模型轻量 JSON reviewer；`warning` 保持 `patch.auto_apply=true`，`fail` 或非法 JSON 返回 `partial_success` 且 `patch.auto_apply=false`。
@@ -33,6 +35,7 @@
 - 中文关键词：同步时生成 2/3 字 n-gram 增强 token，可命中 `秘火`、`玄铁令` 等连续中文短词。
 - 插件命令：`NovelForge: Sync SQLite Index`。
 - Chat 面板工具栏入口：数据库按钮。
+- Agent Chat slash 命令：`/expand scenes`、`/expand beats`、`/reconcile` 复用规划 workflow，并用现有工具卡片授权写入。
 - 插件 dirty 队列：监听 create/modify/delete/rename 和 metadata cache changed。
 - 项目初始化和 Agent 工具写入成功后，相关 Markdown 文件会进入 dirty 队列。
 
@@ -45,6 +48,8 @@
 - `/health`：服务健康检查。
 - `/agent/chat`：Agent Chat 主入口，返回回复、actions、warnings、trace。
 - `/generate`：continue 路径已接入 ContinueWritingGraph，返回 insert patch、retrieval_context、planning_review 和 trace。
+- `/planning/expand`：规划扩展 workflow。
+- `/planning/reconcile`：规划 reconcile workflow。
 - `/rewrite`：保留旧版选区改写命令。
 - `/trace/get`：读取 JSON trace。
 - `/sync/plan`、`/sync/apply`：SQLite 基础索引同步。
@@ -125,6 +130,17 @@
 | 正文偏离规划 warning / proposal 入口 | 已实现最小入口：`proposal_suggestions` 仅返回 `planning_deviation`，不写 vault / SQLite |
 | Obsidian_test 覆盖 | 已实现，样例 beat 包含偏离约束，并有集成测试断言 planning constraints 与 proposal suggestion |
 
+## 步骤 10 验收对照
+
+| 架构目标 | 当前状态 |
+| --- | --- |
+| `/planning/expand` | 已实现最小闭环，支持章节目标拆场景列表、场景列表拆 scene beat |
+| `/planning/reconcile` | 已实现最小闭环，支持正文与规划对比后返回规划 action 或 `planning_deviation` suggestion |
+| 规划资产 Markdown patch/action | 已实现，返回 `AgentFileAction`，由插件授权后写入 |
+| Agent Chat 触发规划 workflow | 已实现 slash 命令 `/expand scenes`、`/expand beats`、`/reconcile` |
+| trace 可审计 | 已实现，记录 request、retrieval context、prompt、provider result 和 response |
+| Obsidian_test 覆盖 | 已实现，测试同步样例库后调用 `/planning/reconcile` 并断言规划 action 与 trace |
+
 ## 当前限制
 
 - 项目初始化模板是固定内置版本，还不能按题材、篇幅、写法偏好动态生成。
@@ -143,14 +159,14 @@
 - `/generate continue` 目前是本地确定性 orchestrator，不引入 LangGraph。
 - Planning Reviewer 是轻量审阅，不等同完整 Consistency Reviewer。
 - 缺少章节目标 / 场景 / beat 时不阻断续写，只返回 warnings 并进入 trace。
-- 完整 proposal 存储、Auto Linker、facts 时间线、正文反向 reconcile 仍未实现；当前只有 response / trace 级 `proposal_suggestions`。
+- 完整 proposal 存储、Auto Linker、facts 时间线和完整 Consistency Reviewer 仍未实现；当前只有 response / trace 级 `proposal_suggestions`。
 - 会话授权只保存在插件内存中。
 
 ## 下一阶段优先级
 
-1. 规划类 Agent Workflow：`/planning/expand` 和 `/planning/reconcile`。
-2. Proposal 机制：新实体、新事实、新关系先进入待确认。
-3. Auto Linker、facts 时间线和正文反向 reconcile。
+1. Proposal 机制：新实体、新事实、新关系先进入待确认。
+2. Auto Linker、facts 时间线和完整 Consistency Reviewer。
+3. 规划 workflow 扩展到 Project / World / Series / Volume / Arc / Plotline。
 
 ## 验证记录
 
@@ -163,5 +179,5 @@ cd plugin && npm run build
 
 结果：
 
-- 后端测试：`43 passed, 1 skipped`。
+- 后端测试：`49 passed, 1 skipped`。
 - 插件构建：TypeScript 检查和 esbuild production build 成功。

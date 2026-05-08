@@ -318,6 +318,10 @@ cd plugin && npm run build
 - 调用 `/retrieve/context` 是否能返回 packed context、可解释 rerank reasons，并在 embedding 不可用时降级为 Planning Asset + FTS + graph。
 - `/generate mode=continue` trace 是否包含 `planning_constraints`，Writer / Planning Reviewer prompt 是否能看到章节目标、场景列表和 scene beat 约束。
 - 使用 `Obsidian_test` 偏离样例时，`/generate mode=continue` 是否返回 `planning_deviation` 类型的 `proposal_suggestions`，且不直接写 vault / SQLite。
+- Agent Chat 输入 `/expand scenes` 是否调用 `/planning/expand` 并把返回 actions 渲染成工具卡片。
+- Agent Chat 输入 `/expand beats` 是否调用 `/planning/expand` 并生成 scene beat 写入卡片。
+- Agent Chat 输入 `/reconcile` 是否调用 `/planning/reconcile` 并返回规划 action 或 `planning_deviation` suggestion。
+- `/planning/expand` 和 `/planning/reconcile` trace 是否包含 request、retrieval context、prompt、provider result 和 response。
 - Agent Chat 回复下方是否显示折叠式 RAG debug panel，且 prompt trace 中包含 `retrieval_context`。
 - Agent Chat 默认用户模式是否保持原有显示；切换到开发模式后，下一次回复下方是否显示 trace viewer。
 - 开发模式 trace viewer 是否能看到 request、retrieval context、prompt、provider result、response 和 raw trace JSON。
@@ -333,7 +337,7 @@ cd plugin && npm run build
 - SQLite 基础索引已支持 `files/chunks/entities/mentions/planning_assets/planning_edges/chunks_fts`，ChromaDB 已支持 chunk 向量索引；两者仍是派生索引。
 - Agent Chat 写入工具不以 `base_content_hash` 作为主要安全机制。
 - 旧版 `/generate` 和 `/rewrite` 仍使用单 patch 与 hash 校验。
-- FTS5、ChromaDB 和 Hybrid RAG 已可调试检索；`/generate continue` 只有 response / trace 级 `proposal_suggestions`，暂无 proposal 存储和 LangGraph workflow。
+- FTS5、ChromaDB 和 Hybrid RAG 已可调试检索；`/generate continue` 与 planning workflow 只有 response / trace 级 `proposal_suggestions`，暂无 proposal 存储和 LangGraph workflow。
 
 ## 故障排查
 

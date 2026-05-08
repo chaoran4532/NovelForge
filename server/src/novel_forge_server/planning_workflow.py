@@ -1,0 +1,474 @@
+import json
+from pathlib import PurePosixPath
+from typing import Any
+from uuid import uuid4
+
+from pydantic import ValidationError
+
+from .providers.base import GenerationProvider, ProviderResult
+from .retrieval import HybridRetriever
+from .schemas import (
+    AgentFileAction,
+    PlanningExpandRequest,
+    PlanningReconcileRequest,
+    PlanningWorkflowResponse,
+    ProposalSuggestion,
+    RetrieveContextRequest,
+    RetrieveContextResponse,
+    TokenUsage,
+)
+from .trace_store import TraceStore
+
+
+PLANNING_SYSTEM_PROMPT = """你是 NovelForge 的规划类 Agent Workflow。
+你只返回完整 JSON，不要输出 Markdown 代码块，不要输出 JSON 之外的文字。
+后端不会直接写 Obsidian vault；你只能返回需要用户授权的 actions 或 proposal_suggestions。
+
+action 规则：
+- create_file 用 content 写入完整 Markdown 文件。
+- modify_file 必须提供 old_text 和 new_text，old_text 必须逐字来自请求或检索上下文。
+- 不要返回 delete_file。
+- 规划文件必须包含 YAML frontmatter。
+- scene_list 必须包含 nf_type: "scene_list"、project、volume、chapter。
+- scene_beat 必须包含 nf_type: "scene_beat"、project、volume、chapter、scene、beat。
+
+JSON schema:
+{
+  "assistant_message": "简短中文说明",
+  "actions": [
+    {
+      "type": "create_file | modify_file",
+      "target_path": "相对 vault 的路径",
+      "summary": "一句话说明",
+      "risk": "low | medium | high",
+      "old_text": "modify_file 必填",
+      "new_text": "modify_file 必填",
+      "content": "create_file 必填"
+    }
+  ],
+  "proposal_suggestions": [
+    {
+      "proposal_type": "planning_deviation",
+      "target_path": "可选规划文件路径",
+      "summary": "建议摘要",
+      "rationale": "原因",
+      "risk_level": "low | medium | high",
+      "evidence_refs": ["..."],
+      "payload": {}
+    }
+  ],
+  "warnings": []
+}
+"""
+
+
+async def run_planning_expand_workflow(
+    request: PlanningExpandRequest,
+    *,
+    provider: GenerationProvider,
+    retriever: HybridRetriever,
+    model: str,
+    max_output_tokens: int,
+    trace_store: TraceStore,
+) -> PlanningWorkflowResponse:
+    retrieval_request = build_expand_retrieval_request(request)
+    retrieval_context = await retriever.retrieve(retrieval_request)
+    prompt = build_expand_prompt(request, retrieval_context)
+    return await run_planning_provider(
+        request_id=request.request_id,
+        request_payload=request.model_dump(),
+        workflow="planning_expand",
+        prompt=prompt,
+        retrieval_context=retrieval_context,
+        provider=provider,
+        model=model,
+        max_output_tokens=max_output_tokens,
+        trace_store=trace_store,
+        current_file=request.current_file,
+        current_file_hash=request.current_file_hash,
+    )
+
+
+async def run_planning_reconcile_workflow(
+    request: PlanningReconcileRequest,
+    *,
+    provider: GenerationProvider,
+    retriever: HybridRetriever,
+    model: str,
+    max_output_tokens: int,
+    trace_store: TraceStore,
+) -> PlanningWorkflowResponse:
+    retrieval_request = build_reconcile_retrieval_request(request)
+    retrieval_context = await retriever.retrieve(retrieval_request)
+    prompt = build_reconcile_prompt(request, retrieval_context)
+    return await run_planning_provider(
+        request_id=request.request_id,
+        request_payload=request.model_dump(),
+        workflow="planning_reconcile",
+        prompt=prompt,
+        retrieval_context=retrieval_context,
+        provider=provider,
+        model=model,
+        max_output_tokens=max_output_tokens,
+        trace_store=trace_store,
+        current_file=request.current_file,
+        current_file_hash=request.current_file_hash,
+    )
+
+
+async def run_planning_provider(
+    *,
+    request_id: str,
+    request_payload: dict[str, Any],
+    workflow: str,
+    prompt: list[dict[str, str]],
+    retrieval_context: RetrieveContextResponse,
+    provider: GenerationProvider,
+    model: str,
+    max_output_tokens: int,
+    trace_store: TraceStore,
+    current_file: str,
+    current_file_hash: str,
+) -> PlanningWorkflowResponse:
+    trace_payload: dict[str, Any] = {
+        "request": request_payload,
+        "workflow": workflow,
+        "retrieval_context": retrieval_context.model_dump(),
+        "prompt": prompt,
+        "model": model,
+    }
+    try:
+        provider_result = await provider.generate(
+            prompt,
+            model=model,
+            max_output_tokens=max_output_tokens,
+        )
+        response = parse_planning_response(
+            provider_result.text,
+            token_usage=provider_result.token_usage,
+            trace_id=request_id,
+            retrieval_context=retrieval_context,
+            current_file=current_file,
+            current_file_hash=current_file_hash,
+        )
+        trace_store.save(
+            {
+                **trace_payload,
+                "provider_result": provider_result_payload(provider_result),
+                "response": response.model_dump(),
+            },
+            trace_id=request_id,
+        )
+        return response
+    except Exception as exc:
+        response = PlanningWorkflowResponse(
+            status="error",
+            assistant_message="规划 workflow 请求失败，没有生成文件操作。",
+            actions=[],
+            proposal_suggestions=[],
+            warnings=[str(exc), *retrieval_context.warnings],
+            trace_id=request_id,
+            retrieval_context=retrieval_context,
+        )
+        trace_store.save(
+            {
+                **trace_payload,
+                "error": {"type": exc.__class__.__name__, "message": str(exc)},
+                "response": response.model_dump(),
+            },
+            trace_id=request_id,
+        )
+        return response
+
+
+def build_expand_retrieval_request(request: PlanningExpandRequest) -> RetrieveContextRequest:
+    query = " ".join(
+        part
+        for part in [
+            request.user_prompt,
+            request.current_file,
+            request.current_file_content[:1600],
+            "章节目标 场景 beat 规划",
+        ]
+        if part
+    )
+    return RetrieveContextRequest(
+        request_id=f"{request.request_id}-retrieval",
+        query=query,
+        current_file=request.current_file,
+        nearby_text=request.nearby_text or request.current_file_content[-1200:],
+        limit=12,
+        max_context_chars=12000,
+        include_debug=True,
+    )
+
+
+def build_reconcile_retrieval_request(request: PlanningReconcileRequest) -> RetrieveContextRequest:
+    query = " ".join(
+        part
+        for part in [
+            request.user_prompt,
+            request.current_file,
+            request.selection,
+            request.nearby_text,
+            request.current_file_content[:1600],
+            "正文 偏离 章节目标 场景 beat reconcile",
+        ]
+        if part
+    )
+    return RetrieveContextRequest(
+        request_id=f"{request.request_id}-retrieval",
+        query=query,
+        current_file=request.current_file,
+        selection=request.selection,
+        nearby_text=request.nearby_text or request.current_file_content[-1200:],
+        limit=12,
+        max_context_chars=12000,
+        include_debug=True,
+    )
+
+
+def build_expand_prompt(
+    request: PlanningExpandRequest,
+    retrieval_context: RetrieveContextResponse,
+) -> list[dict[str, str]]:
+    default_target = default_expand_target_path(request)
+    if request.mode == "chapter_to_scene_list":
+        task = "把当前 chapter_goal 拆成 scene_list Markdown。"
+        target_rule = f"默认目标路径：{default_target}。优先 create_file；如果检索上下文显示该文件已存在且有全文证据，才返回 modify_file。"
+    else:
+        task = "把当前 scene_list 拆成多个 scene_beat Markdown 文件。"
+        target_rule = f"默认目标路径模式：{default_target}。每个 beat 返回一个 create_file action。"
+    content = f"""任务：{task}
+
+当前文件：{request.current_file}
+当前文件内容：
+--- current file
+{request.current_file_content}
+--- end current file
+
+作者补充要求：
+{request.user_prompt or "(无)"}
+
+路径规则：
+{target_rule}
+
+RAG / planning context：
+{retrieval_context.packed_context or "(未检索到)"}
+
+输出要求：
+- 只返回 JSON。
+- assistant_message 简短说明将生成哪些规划文件。
+- action target_path 必须是相对 vault 路径。
+- 不要编造已经写入成功；只返回待授权 actions。"""
+    return [
+        {"role": "system", "content": PLANNING_SYSTEM_PROMPT},
+        {"role": "user", "content": content},
+    ]
+
+
+def build_reconcile_prompt(
+    request: PlanningReconcileRequest,
+    retrieval_context: RetrieveContextResponse,
+) -> list[dict[str, str]]:
+    content = f"""任务：对比当前正文与上游规划资产，生成规划 reconcile 结果。
+
+当前正文文件：{request.current_file}
+当前正文内容：
+--- current draft
+{request.current_file_content}
+--- end current draft
+
+当前选区：
+{request.selection or "(无)"}
+
+光标附近正文：
+{request.nearby_text or "(未提供)"}
+
+作者补充要求：
+{request.user_prompt or "(无)"}
+
+RAG / planning context：
+{retrieval_context.packed_context or "(未检索到)"}
+
+输出策略：
+- 如果正文只是补充了可以安全纳入章节目标、场景列表或 beat 的内容，返回 modify_file action。
+- modify_file.old_text 必须逐字来自检索上下文或当前请求提供的规划文件内容。
+- 如果偏离较大、缺少唯一 old_text、或需要作者判断，返回 planning_deviation proposal_suggestions，不返回不可靠 modify_file。
+- 不要直接修改正文文件。"""
+    return [
+        {"role": "system", "content": PLANNING_SYSTEM_PROMPT},
+        {"role": "user", "content": content},
+    ]
+
+
+def parse_planning_response(
+    raw_text: str,
+    *,
+    token_usage: dict,
+    trace_id: str,
+    retrieval_context: RetrieveContextResponse,
+    current_file: str,
+    current_file_hash: str,
+) -> PlanningWorkflowResponse:
+    payload = load_json_object(raw_text)
+    if payload is None:
+        return PlanningWorkflowResponse(
+            status="partial_success",
+            assistant_message=raw_text.strip() or "模型没有返回可解析规划结果。",
+            actions=[],
+            proposal_suggestions=[],
+            warnings=["Planning workflow response was not valid JSON; no file actions were produced."],
+            trace_id=trace_id,
+            token_usage=token_usage_from_dict(token_usage),
+            retrieval_context=retrieval_context,
+        )
+
+    warnings: list[str] = []
+    actions = parse_planning_actions(payload.get("actions"), warnings, current_file, current_file_hash)
+    proposal_suggestions = parse_proposal_suggestions(payload.get("proposal_suggestions"), warnings, retrieval_context)
+    warnings.extend(str(warning) for warning in payload.get("warnings") or [] if warning)
+    return PlanningWorkflowResponse(
+        status="success",
+        assistant_message=str(payload.get("assistant_message") or "我整理好了规划操作，请查看并决定是否授权。"),
+        actions=actions,
+        proposal_suggestions=proposal_suggestions,
+        warnings=dedupe_preserve_order(warnings),
+        trace_id=trace_id,
+        token_usage=token_usage_from_dict(token_usage),
+        retrieval_context=retrieval_context,
+    )
+
+
+def parse_planning_actions(
+    raw_actions: Any,
+    warnings: list[str],
+    current_file: str,
+    current_file_hash: str,
+) -> list[AgentFileAction]:
+    if not isinstance(raw_actions, list):
+        return []
+    actions: list[AgentFileAction] = []
+    for raw_action in raw_actions:
+        if not isinstance(raw_action, dict):
+            warnings.append("Skipped a non-object planning action.")
+            continue
+        action_type = raw_action.get("type")
+        if action_type not in {"create_file", "modify_file"}:
+            warnings.append(f"Skipped unsupported planning action type: {action_type}")
+            continue
+        normalized = {
+            **raw_action,
+            "action_id": str(raw_action.get("action_id") or uuid4()),
+            "summary": str(raw_action.get("summary") or "规划文件操作"),
+            "risk": raw_action.get("risk") if raw_action.get("risk") in {"low", "medium", "high"} else "medium",
+        }
+        if normalized.get("type") == "modify_file" and not normalized.get("base_content_hash"):
+            if normalized.get("target_path") == current_file:
+                normalized["base_content_hash"] = current_file_hash
+        try:
+            actions.append(AgentFileAction.model_validate(normalized))
+        except ValidationError as exc:
+            warnings.append(f"Skipped invalid planning action: {exc.errors()[0]['msg']}")
+    return actions
+
+
+def parse_proposal_suggestions(
+    raw_items: Any,
+    warnings: list[str],
+    retrieval_context: RetrieveContextResponse,
+) -> list[ProposalSuggestion]:
+    if not isinstance(raw_items, list):
+        return []
+    refs = evidence_refs(retrieval_context)
+    suggestions: list[ProposalSuggestion] = []
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            warnings.append("Skipped a non-object proposal suggestion.")
+            continue
+        if raw_item.get("proposal_type") != "planning_deviation":
+            warnings.append(f"Skipped unsupported proposal type: {raw_item.get('proposal_type')}")
+            continue
+        risk_level = raw_item.get("risk_level")
+        normalized = {
+            "proposal_type": "planning_deviation",
+            "target_path": raw_item.get("target_path") or (refs[0] if refs else None),
+            "summary": str(raw_item.get("summary") or "建议检查正文与规划偏离。"),
+            "rationale": str(raw_item.get("rationale") or ""),
+            "risk_level": risk_level if risk_level in {"low", "medium", "high"} else "medium",
+            "evidence_refs": [str(item) for item in raw_item.get("evidence_refs") or refs],
+            "payload": raw_item.get("payload") if isinstance(raw_item.get("payload"), dict) else {},
+        }
+        try:
+            suggestions.append(ProposalSuggestion.model_validate(normalized))
+        except ValidationError as exc:
+            warnings.append(f"Skipped invalid proposal suggestion: {exc.errors()[0]['msg']}")
+    return suggestions
+
+
+def default_expand_target_path(request: PlanningExpandRequest) -> str:
+    path = PurePosixPath(request.current_file)
+    stem = path.stem
+    parent = path.parent
+    if request.mode == "chapter_to_scene_list":
+        return str(parent / f"{stem}_场景.md")
+    return str(parent / f"{scene_list_prefix(stem)}_场景NN_beatMM.md")
+
+
+def scene_list_prefix(stem: str) -> str:
+    for suffix in ("_场景", "_场景列表", "-场景", "-场景列表"):
+        if stem.endswith(suffix):
+            return stem[: -len(suffix)]
+    return stem
+
+
+def load_json_object(raw_text: str) -> dict | None:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            payload = json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            return None
+    return payload if isinstance(payload, dict) else None
+
+
+def token_usage_from_dict(token_usage: dict) -> TokenUsage:
+    return TokenUsage(
+        prompt_tokens=token_usage.get("prompt_tokens"),
+        completion_tokens=token_usage.get("completion_tokens"),
+        total_tokens=token_usage.get("total_tokens"),
+        raw=token_usage,
+    )
+
+
+def provider_result_payload(result: ProviderResult) -> dict[str, Any]:
+    return {
+        "model": result.model,
+        "text": result.text,
+        "token_usage": result.token_usage,
+        "raw": result.raw,
+    }
+
+
+def evidence_refs(retrieval_context: RetrieveContextResponse) -> list[str]:
+    refs = [asset.file_path for asset in retrieval_context.planning_assets]
+    refs.extend(hit.file_path for hit in retrieval_context.hits)
+    return dedupe_preserve_order(refs)
+
+
+def dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen = set()
+    output = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            output.append(item)
+    return output

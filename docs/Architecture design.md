@@ -2959,6 +2959,8 @@ PlanReconcileGraph
 规划偏离 warning / proposal
 ```
 
+当前状态：已完成最小闭环。后端新增 LLM 驱动的 `/planning/expand` 与 `/planning/reconcile`，复用 Hybrid RAG 检索当前规划上下文，返回待授权 `AgentFileAction` 和 response / trace 级 `ProposalSuggestion`，不直接写 vault / SQLite。`/planning/expand` 当前覆盖 `chapter_to_scene_list` 与 `scene_list_to_beats`；`/planning/reconcile` 当前覆盖 draft 与 chapter_goal / scene_list / scene_beat 的反向对比。Obsidian Agent Chat 通过 `/expand scenes`、`/expand beats`、`/reconcile` slash 命令触发，并复用现有工具卡片授权流程。完整 Project / World / Series / Volume / Arc / Plotline 图和持久 proposal 机制留到后续阶段。
+
 ---
 
 ### Phase 11：Proposal 机制

@@ -567,6 +567,91 @@ Planning Reviewer 行为：
 
 Trace 会保存 request、request planner、retrieval request/response、planning constraints、writer prompt/result、deterministic reviewer findings、reviewer prompt/result、planning review、patch、final response；`token_usage.raw` 中区分 `writer` 和 `reviewer`。
 
+## `POST /planning/expand`
+
+规划扩展 workflow。Agent Chat 支持 slash 命令：
+
+```text
+/expand scenes
+/expand beats
+```
+
+请求：
+
+```json
+{
+  "request_id": "uuid",
+  "mode": "chapter_to_scene_list",
+  "current_file": "04_章节规划/第01卷/第001章.md",
+  "current_file_content": "当前规划文件全文",
+  "current_file_hash": "sha256...",
+  "user_prompt": "可选补充要求",
+  "nearby_text": "可选附近内容",
+  "vault_files": ["04_章节规划/第01卷/第001章.md"],
+  "max_output_tokens": 6000
+}
+```
+
+`mode` 可选：
+
+- `chapter_to_scene_list`：从 `chapter_goal` 生成 `scene_list` Markdown；默认目标路径为同目录 `<章节文件名>_场景.md`。
+- `scene_list_to_beats`：从 `scene_list` 生成多个 `scene_beat` Markdown；默认目标路径模式为同目录 `<章节前缀>_场景NN_beatMM.md`。
+
+响应使用 `PlanningWorkflowResponse`：
+
+```json
+{
+  "status": "success",
+  "assistant_message": "我会创建场景列表。",
+  "actions": [
+    {
+      "action_id": "uuid",
+      "type": "create_file",
+      "target_path": "04_章节规划/第01卷/第001章_场景.md",
+      "summary": "创建第001章场景列表",
+      "risk": "medium",
+      "base_content_hash": null,
+      "old_text": null,
+      "new_text": null,
+      "content": "---\nnf_type: \"scene_list\"\n..."
+    }
+  ],
+  "proposal_suggestions": [],
+  "warnings": [],
+  "trace_id": "uuid",
+  "token_usage": {},
+  "retrieval_context": {}
+}
+```
+
+后端只返回待授权 actions，不直接写 vault。模型非法 JSON 时返回 `partial_success`，`actions=[]`。
+
+## `POST /planning/reconcile`
+
+规划 reconcile workflow。Agent Chat 支持 slash 命令：
+
+```text
+/reconcile
+```
+
+请求：
+
+```json
+{
+  "request_id": "uuid",
+  "current_file": "05_正文/第01卷/第001章.md",
+  "current_file_content": "当前正文全文",
+  "current_file_hash": "sha256...",
+  "selection": "",
+  "nearby_text": "光标附近正文",
+  "user_prompt": "可选补充要求",
+  "vault_files": ["05_正文/第01卷/第001章.md"],
+  "max_output_tokens": 6000
+}
+```
+
+Workflow 会检索当前正文关联的 chapter goal、scene list 和 scene beat。若能安全定位规划文件中的唯一 `old_text`，可返回 `modify_file` action；若偏离较大或无法可靠修改，则返回 `planning_deviation` proposal suggestion。后端不会直接修改正文或规划文件。
+
 ## `POST /rewrite`
 
 改写命令使用：

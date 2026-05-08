@@ -135,6 +135,43 @@ export interface AgentChatResponse {
   retrieval_context?: RetrieveContextResponse | null;
 }
 
+export type PlanningExpandMode = "chapter_to_scene_list" | "scene_list_to_beats";
+
+export interface PlanningExpandRequest {
+  request_id: string;
+  mode: PlanningExpandMode;
+  current_file: string;
+  current_file_content: string;
+  current_file_hash: string;
+  user_prompt: string;
+  nearby_text: string;
+  vault_files: string[];
+  max_output_tokens?: number | null;
+}
+
+export interface PlanningReconcileRequest {
+  request_id: string;
+  current_file: string;
+  current_file_content: string;
+  current_file_hash: string;
+  selection: string;
+  nearby_text: string;
+  user_prompt: string;
+  vault_files: string[];
+  max_output_tokens?: number | null;
+}
+
+export interface PlanningWorkflowResponse {
+  status: "success" | "error" | "partial_success";
+  assistant_message: string;
+  actions: AgentFileAction[];
+  proposal_suggestions: ProposalSuggestion[];
+  warnings: string[];
+  trace_id: string;
+  token_usage: TokenUsage;
+  retrieval_context?: RetrieveContextResponse | null;
+}
+
 export interface RetrieveContextSection {
   title: string;
   content: string;

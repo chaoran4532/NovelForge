@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 
 
 Mode = Literal["continue", "rewrite"]
+PlanningExpandMode = Literal["chapter_to_scene_list", "scene_list_to_beats"]
 EditKind = Literal["add", "modify"]
 PatchOperationType = Literal["insert_text", "replace_range", "replace_unique_text"]
 ResponseStatus = Literal["success", "error", "partial_success"]
@@ -162,6 +163,41 @@ class AgentChatResponse(BaseModel):
     conversation_id: str
     assistant_message: str
     actions: list[AgentFileAction] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    trace_id: str
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
+    retrieval_context: "RetrieveContextResponse | None" = None
+
+
+class PlanningExpandRequest(BaseModel):
+    request_id: str
+    mode: PlanningExpandMode
+    current_file: str
+    current_file_content: str
+    current_file_hash: str
+    user_prompt: str = ""
+    nearby_text: str = ""
+    vault_files: list[str] = Field(default_factory=list)
+    max_output_tokens: int | None = None
+
+
+class PlanningReconcileRequest(BaseModel):
+    request_id: str
+    current_file: str
+    current_file_content: str
+    current_file_hash: str
+    selection: str = ""
+    nearby_text: str = ""
+    user_prompt: str = ""
+    vault_files: list[str] = Field(default_factory=list)
+    max_output_tokens: int | None = None
+
+
+class PlanningWorkflowResponse(BaseModel):
+    status: ResponseStatus
+    assistant_message: str
+    actions: list[AgentFileAction] = Field(default_factory=list)
+    proposal_suggestions: list[ProposalSuggestion] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     trace_id: str
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
