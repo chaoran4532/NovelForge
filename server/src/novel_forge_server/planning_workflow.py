@@ -48,7 +48,7 @@ JSON schema:
   ],
   "proposal_suggestions": [
     {
-      "proposal_type": "planning_deviation",
+      "proposal_type": "planning_deviation | planning_asset_update",
       "target_path": "可选规划文件路径",
       "summary": "建议摘要",
       "rationale": "原因",
@@ -386,16 +386,17 @@ def parse_proposal_suggestions(
         if not isinstance(raw_item, dict):
             warnings.append("Skipped a non-object proposal suggestion.")
             continue
-        if raw_item.get("proposal_type") != "planning_deviation":
+        if raw_item.get("proposal_type") not in {"planning_deviation", "planning_asset_update"}:
             warnings.append(f"Skipped unsupported proposal type: {raw_item.get('proposal_type')}")
             continue
         risk_level = raw_item.get("risk_level")
         normalized = {
-            "proposal_type": "planning_deviation",
+            "proposal_type": raw_item.get("proposal_type"),
             "target_path": raw_item.get("target_path") or (refs[0] if refs else None),
             "summary": str(raw_item.get("summary") or "建议检查正文与规划偏离。"),
             "rationale": str(raw_item.get("rationale") or ""),
             "risk_level": risk_level if risk_level in {"low", "medium", "high"} else "medium",
+            "confidence": raw_item.get("confidence"),
             "evidence_refs": [str(item) for item in raw_item.get("evidence_refs") or refs],
             "payload": raw_item.get("payload") if isinstance(raw_item.get("payload"), dict) else {},
         }

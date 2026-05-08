@@ -13,7 +13,16 @@ ChatRole = Literal["user", "assistant"]
 AgentActionType = Literal["modify_file", "create_file", "create_folder", "delete_file"]
 ActionRisk = Literal["low", "medium", "high"]
 SyncFileEvent = Literal["upsert", "delete"]
-ProposalType = Literal["planning_deviation"]
+ProposalType = Literal[
+    "planning_deviation",
+    "planning_asset_update",
+    "new_entity",
+    "new_alias",
+    "new_fact",
+    "new_relation",
+]
+ProposalStatus = Literal["pending", "accepted", "rejected"]
+ProposalListStatus = Literal["pending", "accepted", "rejected", "all"]
 
 
 class CursorPosition(BaseModel):
@@ -87,11 +96,13 @@ class PlanningReviewResult(BaseModel):
 
 
 class ProposalSuggestion(BaseModel):
+    proposal_id: int | None = None
     proposal_type: ProposalType
     target_path: str | None = None
     summary: str
     rationale: str = ""
     risk_level: ActionRisk = "medium"
+    confidence: float | None = Field(default=None, ge=0, le=1)
     evidence_refs: list[str] = Field(default_factory=list)
     payload: dict = Field(default_factory=dict)
 
@@ -163,6 +174,7 @@ class AgentChatResponse(BaseModel):
     conversation_id: str
     assistant_message: str
     actions: list[AgentFileAction] = Field(default_factory=list)
+    proposal_suggestions: list[ProposalSuggestion] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     trace_id: str
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
@@ -202,6 +214,53 @@ class PlanningWorkflowResponse(BaseModel):
     trace_id: str
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
     retrieval_context: "RetrieveContextResponse | None" = None
+
+
+class ProposalRecord(BaseModel):
+    proposal_id: int
+    proposal_type: ProposalType
+    status: ProposalStatus
+    target_path: str | None = None
+    summary: str
+    rationale: str = ""
+    risk_level: ActionRisk = "medium"
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    evidence_refs: list[str] = Field(default_factory=list)
+    payload: dict = Field(default_factory=dict)
+    accept_actions: list[AgentFileAction] = Field(default_factory=list)
+    source_request_id: str | None = None
+    source_trace_id: str | None = None
+    source_endpoint: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+    decided_at: str | None = None
+
+
+class ProposalListRequest(BaseModel):
+    request_id: str
+    status: ProposalListStatus = "pending"
+    proposal_type: ProposalType | None = None
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+class ProposalListResponse(BaseModel):
+    status: ResponseStatus
+    proposals: list[ProposalRecord] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    trace_id: str
+
+
+class ProposalDecisionRequest(BaseModel):
+    request_id: str
+    proposal_id: int = Field(ge=1)
+
+
+class ProposalDecisionResponse(BaseModel):
+    status: ResponseStatus
+    proposal: ProposalRecord | None = None
+    warnings: list[str] = Field(default_factory=list)
+    trace_id: str
 
 
 class SyncFilePayload(BaseModel):

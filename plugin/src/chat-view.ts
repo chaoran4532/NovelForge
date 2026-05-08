@@ -131,6 +131,14 @@ export class NovelForgeChatView extends ItemView {
       )
       .addButton((button) =>
         button
+          .setIcon("list-checks")
+          .setTooltip("打开待确认 Proposals")
+          .onClick(() => {
+            void this.plugin.activateProposalsView();
+          })
+      )
+      .addButton((button) =>
+        button
           .setIcon("refresh-cw")
           .setTooltip("检查本地服务")
           .onClick(() => {
@@ -374,6 +382,15 @@ export class NovelForgeChatView extends ItemView {
     }
     if (response.warnings.length > 0) {
       yield { type: "notice", level: "warning", content: response.warnings.join("; ") };
+    }
+    if (response.proposal_suggestions.length > 0) {
+      yield {
+        type: "notice",
+        level: "info",
+        content: response.proposal_suggestions
+          .map((item) => `Proposal #${item.proposal_id ?? "pending"}: ${item.summary}`)
+          .join("; "),
+      };
     }
     if (response.actions.length > 0) {
       yield { type: "tool_calls", toolCalls: response.actions.map(actionToToolCall) };

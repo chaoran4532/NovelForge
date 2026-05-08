@@ -83,12 +83,25 @@ export interface PlanningReviewResult {
   raw?: Record<string, unknown> | string | null;
 }
 
+export type ProposalType =
+  | "planning_deviation"
+  | "planning_asset_update"
+  | "new_entity"
+  | "new_alias"
+  | "new_fact"
+  | "new_relation";
+
+export type ProposalStatus = "pending" | "accepted" | "rejected";
+export type ProposalListStatus = ProposalStatus | "all";
+
 export interface ProposalSuggestion {
-  proposal_type: "planning_deviation";
+  proposal_id?: number | null;
+  proposal_type: ProposalType;
   target_path?: string | null;
   summary: string;
   rationale: string;
   risk_level: "low" | "medium" | "high";
+  confidence?: number | null;
   evidence_refs: string[];
   payload: Record<string, unknown>;
 }
@@ -129,6 +142,7 @@ export interface AgentChatResponse {
   conversation_id: string;
   assistant_message: string;
   actions: AgentFileAction[];
+  proposal_suggestions: ProposalSuggestion[];
   warnings: string[];
   trace_id: string;
   token_usage: TokenUsage;
@@ -170,6 +184,53 @@ export interface PlanningWorkflowResponse {
   trace_id: string;
   token_usage: TokenUsage;
   retrieval_context?: RetrieveContextResponse | null;
+}
+
+export interface ProposalRecord {
+  proposal_id: number;
+  proposal_type: ProposalType;
+  status: ProposalStatus;
+  target_path?: string | null;
+  summary: string;
+  rationale: string;
+  risk_level: "low" | "medium" | "high";
+  confidence?: number | null;
+  evidence_refs: string[];
+  payload: Record<string, unknown>;
+  accept_actions: AgentFileAction[];
+  source_request_id?: string | null;
+  source_trace_id?: string | null;
+  source_endpoint?: string | null;
+  warnings: string[];
+  created_at: string;
+  updated_at: string;
+  decided_at?: string | null;
+}
+
+export interface ProposalListRequest {
+  request_id: string;
+  status: ProposalListStatus;
+  proposal_type?: ProposalType | null;
+  limit: number;
+}
+
+export interface ProposalListResponse {
+  status: "success" | "error" | "partial_success";
+  proposals: ProposalRecord[];
+  warnings: string[];
+  trace_id: string;
+}
+
+export interface ProposalDecisionRequest {
+  request_id: string;
+  proposal_id: number;
+}
+
+export interface ProposalDecisionResponse {
+  status: "success" | "error" | "partial_success";
+  proposal?: ProposalRecord | null;
+  warnings: string[];
+  trace_id: string;
 }
 
 export interface RetrieveContextSection {

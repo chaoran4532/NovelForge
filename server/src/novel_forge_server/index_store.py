@@ -23,7 +23,7 @@ from .schemas import (
 )
 
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 
 @dataclass
@@ -445,6 +445,27 @@ class SQLiteIndexStore:
                     FOREIGN KEY(evidence_chunk_id) REFERENCES chunks(id)
                 );
 
+                CREATE TABLE IF NOT EXISTS proposals (
+                    id INTEGER PRIMARY KEY,
+                    proposal_type TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    target_path TEXT,
+                    summary TEXT NOT NULL,
+                    rationale TEXT,
+                    risk_level TEXT NOT NULL DEFAULT 'medium',
+                    confidence REAL,
+                    payload_json TEXT NOT NULL,
+                    evidence_refs_json TEXT NOT NULL,
+                    accept_actions_json TEXT NOT NULL,
+                    source_request_id TEXT,
+                    source_trace_id TEXT,
+                    source_endpoint TEXT,
+                    warnings_json TEXT NOT NULL,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    decided_at TEXT
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
                 CREATE INDEX IF NOT EXISTS idx_chunks_file_id ON chunks(file_id);
                 CREATE INDEX IF NOT EXISTS idx_entities_canonical_name ON entities(canonical_name);
@@ -456,6 +477,9 @@ class SQLiteIndexStore:
                 CREATE INDEX IF NOT EXISTS idx_planning_edges_target_asset_id ON planning_edges(target_asset_id);
                 CREATE INDEX IF NOT EXISTS idx_planning_edges_target_entity_id ON planning_edges(target_entity_id);
                 CREATE INDEX IF NOT EXISTS idx_planning_edges_relation_type ON planning_edges(relation_type);
+                CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status);
+                CREATE INDEX IF NOT EXISTS idx_proposals_type ON proposals(proposal_type);
+                CREATE INDEX IF NOT EXISTS idx_proposals_source_request_id ON proposals(source_request_id);
                 """
             )
             conn.execute(

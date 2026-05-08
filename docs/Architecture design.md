@@ -2929,7 +2929,7 @@ trace 记录上游规划证据
 正文反向更新规划 proposal 的最小入口
 ```
 
-当前状态：已完成续写闭环增强切片。`/generate mode=continue` 仍使用本地确定性 ContinueWritingGraph，不新增 `/planning/expand`，也不落地完整 Proposal 存储。Graph 在 Retrieve Context 后新增 Planning Constraints 阶段，从 Hybrid RAG 的 planning assets 和 top hits 中提取 chapter_goal、scene_list / scene、scene_beat 等结构化约束，并单独注入 Writer 与 Planning Reviewer prompt。Trace 已记录 `planning_constraints`。Planning Reviewer JSON 支持最小 `proposal_suggestions`，当前只接受 `planning_deviation`，用于正文偏离规划时在 response / trace 中返回反向更新规划建议；后端不会直接写 vault 或 SQLite。
+当前状态：已完成续写闭环增强切片。`/generate mode=continue` 仍使用本地确定性 ContinueWritingGraph。Graph 在 Retrieve Context 后新增 Planning Constraints 阶段，从 Hybrid RAG 的 planning assets 和 top hits 中提取 chapter_goal、scene_list / scene、scene_beat 等结构化约束，并单独注入 Writer 与 Planning Reviewer prompt。Trace 已记录 `planning_constraints`。Planning Reviewer JSON 支持 `planning_deviation` proposal suggestion；步骤 11 后该 suggestion 会持久化为 pending proposal。后端不会直接写 vault。
 
 ---
 
@@ -2959,7 +2959,7 @@ PlanReconcileGraph
 规划偏离 warning / proposal
 ```
 
-当前状态：已完成最小闭环。后端新增 LLM 驱动的 `/planning/expand` 与 `/planning/reconcile`，复用 Hybrid RAG 检索当前规划上下文，返回待授权 `AgentFileAction` 和 response / trace 级 `ProposalSuggestion`，不直接写 vault / SQLite。`/planning/expand` 当前覆盖 `chapter_to_scene_list` 与 `scene_list_to_beats`；`/planning/reconcile` 当前覆盖 draft 与 chapter_goal / scene_list / scene_beat 的反向对比。Obsidian Agent Chat 通过 `/expand scenes`、`/expand beats`、`/reconcile` slash 命令触发，并复用现有工具卡片授权流程。完整 Project / World / Series / Volume / Arc / Plotline 图和持久 proposal 机制留到后续阶段。
+当前状态：已完成最小闭环。后端新增 LLM 驱动的 `/planning/expand` 与 `/planning/reconcile`，复用 Hybrid RAG 检索当前规划上下文，返回待授权 `AgentFileAction` 和 `ProposalSuggestion`，不直接写 vault。`/planning/expand` 当前覆盖 `chapter_to_scene_list` 与 `scene_list_to_beats`；`/planning/reconcile` 当前覆盖 draft 与 chapter_goal / scene_list / scene_beat 的反向对比。Obsidian Agent Chat 通过 `/expand scenes`、`/expand beats`、`/reconcile` slash 命令触发，并复用现有工具卡片授权流程。完整 Project / World / Series / Volume / Arc / Plotline 图留到后续阶段。
 
 ---
 
@@ -2983,6 +2983,8 @@ PlanReconcileGraph
 /proposals/reject
 Obsidian proposal side panel
 ```
+
+当前状态：已完成最小闭环。后端新增 SQLite `proposals` 表和 `/proposals/list`、`/proposals/accept`、`/proposals/reject`。`/generate continue`、`/planning/reconcile`、`/agent/chat` 的合法 `proposal_suggestions` 会持久化为 pending proposal，并在 response / trace 中回填 `proposal_id` / `persisted_proposals`。当前支持 `planning_deviation`、`planning_asset_update`、`new_entity`、`new_alias`、`new_fact`、`new_relation`。接受 proposal 只更新 proposal 状态，不直接写 vault；可执行 Markdown 变更仍通过 `accept_actions` 交给 Obsidian 插件授权执行。插件端已新增最小 `NovelForge Proposals` 面板，用于刷新 pending proposals、授权执行 accept actions、接受或拒绝。编辑后接受、合并到已有实体和复杂冲突合并 UI 留给后续增强。
 
 ---
 

@@ -3,7 +3,13 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from .schemas import AgentChatRequest, AgentChatResponse, AgentFileAction, RetrieveContextResponse
+from .schemas import (
+    AgentChatRequest,
+    AgentChatResponse,
+    AgentFileAction,
+    ProposalSuggestion,
+    RetrieveContextResponse,
+)
 
 
 AGENT_SYSTEM_PROMPT = """你是 NovelForge 的本地写作 Agent，运行在 Obsidian 插件中。
@@ -35,9 +41,30 @@ JSON 格式：
       "content": "仅 create_file 必填"
     }
   ],
+  "proposal_suggestions": [
+    {
+      "proposal_type": "new_entity | new_alias | new_fact | new_relation | planning_asset_update | planning_deviation",
+      "target_path": "可选目标 Markdown 路径",
+      "summary": "建议摘要",
+      "rationale": "为什么需要作者确认",
+      "risk_level": "low | medium | high",
+      "confidence": 0.75,
+      "evidence_refs": ["..."],
+      "payload": {}
+    }
+  ],
   "warnings": []
 }
 """
+
+ALLOWED_AGENT_PROPOSAL_TYPES = {
+    "planning_deviation",
+    "planning_asset_update",
+    "new_entity",
+    "new_alias",
+    "new_fact",
+    "new_relation",
+}
 
 
 def build_agent_messages(
@@ -108,6 +135,7 @@ def parse_agent_response(
             conversation_id=request.conversation_id or str(uuid4()),
             assistant_message=raw_text.strip() or "模型没有返回可显示内容。",
             actions=[],
+            proposal_suggestions=[],
             warnings=["Agent response was not valid JSON; no file actions were produced."],
             trace_id=trace_id,
             token_usage=_token_usage_from_dict(token_usage),
@@ -138,16 +166,49 @@ def parse_agent_response(
 
     raw_warnings = payload.get("warnings") or []
     warnings.extend(str(warning) for warning in raw_warnings if warning)
+    proposal_suggestions = parse_agent_proposal_suggestions(payload.get("proposal_suggestions"), warnings)
 
     return AgentChatResponse(
         status="success",
         conversation_id=request.conversation_id or str(uuid4()),
         assistant_message=assistant_message,
         actions=parsed_actions,
+        proposal_suggestions=proposal_suggestions,
         warnings=warnings,
         trace_id=trace_id,
         token_usage=_token_usage_from_dict(token_usage),
     )
+
+
+def parse_agent_proposal_suggestions(raw_items, warnings: list[str]) -> list[ProposalSuggestion]:
+    if not isinstance(raw_items, list):
+        return []
+    suggestions: list[ProposalSuggestion] = []
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            warnings.append("Skipped a non-object proposal suggestion.")
+            continue
+        proposal_type = raw_item.get("proposal_type")
+        if proposal_type not in ALLOWED_AGENT_PROPOSAL_TYPES:
+            warnings.append(f"Skipped unsupported proposal type: {proposal_type}")
+            continue
+        risk_level = raw_item.get("risk_level")
+        payload_value = raw_item.get("payload")
+        normalized = {
+            "proposal_type": proposal_type,
+            "target_path": raw_item.get("target_path"),
+            "summary": str(raw_item.get("summary") or "待确认变更"),
+            "rationale": str(raw_item.get("rationale") or ""),
+            "risk_level": risk_level if risk_level in {"low", "medium", "high"} else "medium",
+            "confidence": raw_item.get("confidence"),
+            "evidence_refs": [str(item) for item in raw_item.get("evidence_refs") or []],
+            "payload": payload_value if isinstance(payload_value, dict) else {},
+        }
+        try:
+            suggestions.append(ProposalSuggestion.model_validate(normalized))
+        except ValidationError as exc:
+            warnings.append(f"Skipped invalid proposal suggestion: {exc.errors()[0]['msg']}")
+    return suggestions
 
 
 def _load_json_object(raw_text: str) -> dict | None:

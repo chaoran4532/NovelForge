@@ -87,6 +87,22 @@ NovelForge: Open Agent Chat
       "content": "第二章正文全文..."
     }
   ],
+  "proposal_suggestions": [
+    {
+      "proposal_id": 12,
+      "proposal_type": "new_entity",
+      "target_path": null,
+      "summary": "新增功法焚天九转",
+      "rationale": "正文中首次出现，需要作者确认。",
+      "risk_level": "medium",
+      "confidence": 0.74,
+      "evidence_refs": ["正文/第二章.md"],
+      "payload": {
+        "canonical_name": "焚天九转",
+        "entity_type": "skill"
+      }
+    }
+  ],
   "warnings": [],
   "trace_id": "uuid",
   "token_usage": {
@@ -96,6 +112,8 @@ NovelForge: Open Agent Chat
   }
 }
 ```
+
+Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新事实、新关系和高风险规划变更。合法 suggestions 会自动写入 `/proposals/list` 可见的待确认 proposal。
 
 `trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 request、RAG 检索、prompt、模型原始输出、action 解析结果和错误信息。
 
@@ -543,21 +561,32 @@ Graph 会读取 Hybrid RAG `packed_context`、planning assets、top hits、当�
 }
 ```
 
-`proposal_suggestions` 是正文偏离规划时的最小 proposal 入口，只表达“建议反向更新规划”的结构化建议；后端不会写入 vault 或 SQLite，插件也不会自动执行。当前只接受：
+`proposal_suggestions` 是待确认变更入口。步骤 11 后，`/generate mode=continue`、`/planning/reconcile` 和 `/agent/chat` 返回的合法 suggestions 会持久化到 SQLite `proposals` 表，并回填 `proposal_id`；后端仍不会直接写 vault。
 
 ```json
 {
+  "proposal_id": 12,
   "proposal_type": "planning_deviation",
   "target_path": "04_章节规划/第01卷/第001章_场景01_beat01.md",
   "summary": "建议确认是否把新转折纳入当前 beat。",
   "rationale": "续写引入了规划中没有的转折。",
   "risk_level": "medium",
+  "confidence": 0.72,
   "evidence_refs": [
     "04_章节规划/第01卷/第001章_场景01_beat01.md"
   ],
   "payload": {}
 }
 ```
+
+当前 proposal 类型：
+
+- `planning_deviation`
+- `planning_asset_update`
+- `new_entity`
+- `new_alias`
+- `new_fact`
+- `new_relation`
 
 Planning Reviewer 行为：
 
@@ -651,6 +680,86 @@ Trace 会保存 request、request planner、retrieval request/response、plannin
 ```
 
 Workflow 会检索当前正文关联的 chapter goal、scene list 和 scene beat。若能安全定位规划文件中的唯一 `old_text`，可返回 `modify_file` action；若偏离较大或无法可靠修改，则返回 `planning_deviation` proposal suggestion。后端不会直接修改正文或规划文件。
+
+## Proposal APIs
+
+Proposal 是本地 SQLite 中的待确认 workflow 状态，不是正式事实源。接受 proposal 只改变 proposal 状态；真正的 Markdown 写入仍由插件端对 `accept_actions` 做授权并执行。
+
+### `POST /proposals/list`
+
+请求：
+
+```json
+{
+  "request_id": "uuid",
+  "status": "pending",
+  "proposal_type": "new_entity",
+  "limit": 100
+}
+```
+
+`status` 可为 `pending`、`accepted`、`rejected`、`all`；`proposal_type` 可省略。
+
+响应：
+
+```json
+{
+  "status": "success",
+  "proposals": [
+    {
+      "proposal_id": 12,
+      "proposal_type": "new_entity",
+      "status": "pending",
+      "target_path": null,
+      "summary": "新增功法焚天九转",
+      "rationale": "正文中首次出现。",
+      "risk_level": "medium",
+      "confidence": 0.74,
+      "evidence_refs": ["05_正文/第01卷/第001章.md"],
+      "payload": {
+        "canonical_name": "焚天九转",
+        "entity_type": "skill"
+      },
+      "accept_actions": [
+        {
+          "action_id": "uuid",
+          "type": "create_file",
+          "target_path": "01_世界观/焚天九转.md",
+          "summary": "创建新实体：焚天九转",
+          "risk": "medium",
+          "content": "---\nnf_type: \"skill\"\n..."
+        }
+      ],
+      "source_request_id": "uuid",
+      "source_trace_id": "uuid",
+      "source_endpoint": "/agent/chat",
+      "warnings": [],
+      "created_at": "2026-05-08T00:00:00+00:00",
+      "updated_at": "2026-05-08T00:00:00+00:00",
+      "decided_at": null
+    }
+  ],
+  "warnings": [],
+  "trace_id": "uuid"
+}
+```
+
+### `POST /proposals/accept`
+
+请求：
+
+```json
+{
+  "request_id": "uuid",
+  "proposal_id": 12
+}
+```
+
+响应返回更新后的 `ProposalRecord`。该接口不会写 vault；插件应先授权并执行 `accept_actions`，成功后再调用本接口。没有 `accept_actions` 的 proposal 也可以被标记为 accepted，用于表示作者已手动处理。
+
+### `POST /proposals/reject`
+
+请求同 accept。响应返回更新后的 `ProposalRecord`。已处理过的 proposal 再次 accept / reject 会返回 `partial_success` 和 warning。
 
 ## `POST /rewrite`
 

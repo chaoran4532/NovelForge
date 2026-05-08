@@ -31,7 +31,7 @@ def test_schema_init_is_repeatable(tmp_path):
         fts_row = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts'"
         ).fetchone()
-    assert row[0] == "3"
+    assert row[0] == "4"
     assert fts_row[0] == "chunks_fts"
 
 

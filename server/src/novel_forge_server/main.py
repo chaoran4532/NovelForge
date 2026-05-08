@@ -1,5 +1,6 @@
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from .agent import build_agent_messages, parse_agent_response
 from .config import Settings, get_settings
@@ -8,6 +9,7 @@ from .index_store import SQLiteIndexStore
 from .patches import build_patch
 from .planning_workflow import run_planning_expand_workflow, run_planning_reconcile_workflow
 from .prompts import build_messages
+from .proposals import ProposalStore
 from .providers import OpenAIProvider
 from .retrieval import HybridRetriever
 from .schemas import (
@@ -20,6 +22,12 @@ from .schemas import (
     PlanningContextRequest,
     PlanningContextResponse,
     PlanningExpandRequest,
+    ProposalDecisionRequest,
+    ProposalDecisionResponse,
+    ProposalListRequest,
+    ProposalListResponse,
+    ProposalRecord,
+    ProposalSuggestion,
     PlanningReconcileRequest,
     PlanningWorkflowResponse,
     RetrieveContextRequest,
@@ -59,6 +67,10 @@ def require_api_key(
 
 def get_trace_store(app_settings: Settings = Depends(get_settings)) -> TraceStore:
     return TraceStore(app_settings.trace_dir)
+
+
+def get_proposal_store(app_settings: Settings = Depends(get_settings)) -> ProposalStore:
+    return ProposalStore(app_settings.index_db_path)
 
 
 @app.get("/health")
@@ -236,6 +248,57 @@ async def retrieve_context(
     return response
 
 
+@app.post("/proposals/list", response_model=ProposalListResponse, dependencies=[Depends(require_api_key)])
+async def proposals_list(
+    request: ProposalListRequest,
+    proposal_store: ProposalStore = Depends(get_proposal_store),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> ProposalListResponse:
+    response = proposal_store.list(request)
+    trace_store.save(
+        {
+            "request": request.model_dump(),
+            "response": response.model_dump(),
+        },
+        trace_id=request.request_id,
+    )
+    return response
+
+
+@app.post("/proposals/accept", response_model=ProposalDecisionResponse, dependencies=[Depends(require_api_key)])
+async def proposals_accept(
+    request: ProposalDecisionRequest,
+    proposal_store: ProposalStore = Depends(get_proposal_store),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> ProposalDecisionResponse:
+    response = proposal_store.accept(proposal_id=request.proposal_id, request_id=request.request_id)
+    trace_store.save(
+        {
+            "request": request.model_dump(),
+            "response": response.model_dump(),
+        },
+        trace_id=request.request_id,
+    )
+    return response
+
+
+@app.post("/proposals/reject", response_model=ProposalDecisionResponse, dependencies=[Depends(require_api_key)])
+async def proposals_reject(
+    request: ProposalDecisionRequest,
+    proposal_store: ProposalStore = Depends(get_proposal_store),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> ProposalDecisionResponse:
+    response = proposal_store.reject(proposal_id=request.proposal_id, request_id=request.request_id)
+    trace_store.save(
+        {
+            "request": request.model_dump(),
+            "response": response.model_dump(),
+        },
+        trace_id=request.request_id,
+    )
+    return response
+
+
 @app.post("/planning/expand", response_model=PlanningWorkflowResponse, dependencies=[Depends(require_api_key)])
 async def planning_expand(
     request: PlanningExpandRequest,
@@ -246,13 +309,21 @@ async def planning_expand(
         api_key=app_settings.openai_api_key,
         base_url=app_settings.openai_base_url,
     )
-    return await run_planning_expand_workflow(
+    response = await run_planning_expand_workflow(
         request,
         provider=provider,
         retriever=build_hybrid_retriever(app_settings),
         model=app_settings.openai_model,
         max_output_tokens=request.max_output_tokens or app_settings.max_output_tokens,
         trace_store=trace_store,
+    )
+    return persist_response_proposals(
+        response,
+        app_settings=app_settings,
+        trace_store=trace_store,
+        request_id=request.request_id,
+        source_endpoint="/planning/expand",
+        trace_response_key="response",
     )
 
 
@@ -266,13 +337,21 @@ async def planning_reconcile(
         api_key=app_settings.openai_api_key,
         base_url=app_settings.openai_base_url,
     )
-    return await run_planning_reconcile_workflow(
+    response = await run_planning_reconcile_workflow(
         request,
         provider=provider,
         retriever=build_hybrid_retriever(app_settings),
         model=app_settings.openai_model,
         max_output_tokens=request.max_output_tokens or app_settings.max_output_tokens,
         trace_store=trace_store,
+    )
+    return persist_response_proposals(
+        response,
+        app_settings=app_settings,
+        trace_store=trace_store,
+        request_id=request.request_id,
+        source_endpoint="/planning/reconcile",
+        trace_response_key="response",
     )
 
 
@@ -330,6 +409,70 @@ def embedding_api_key(app_settings: Settings) -> str | None:
 
 def embedding_base_url(app_settings: Settings) -> str | None:
     return app_settings.embedding_base_url or app_settings.openai_base_url
+
+
+def persist_response_proposals(
+    response: BaseModel,
+    *,
+    app_settings: Settings,
+    trace_store: TraceStore,
+    request_id: str,
+    source_endpoint: str,
+    trace_response_key: str,
+):
+    updated_response, persisted_proposals = persist_response_proposals_without_trace(
+        response,
+        app_settings=app_settings,
+        request_id=request_id,
+        source_endpoint=source_endpoint,
+    )
+    if not persisted_proposals:
+        return updated_response
+    trace_payload = trace_store.get(request_id) or {}
+    trace_payload["persisted_proposals"] = persisted_proposals
+    trace_payload[trace_response_key] = updated_response.model_dump()
+    trace_store.save(trace_payload, trace_id=request_id)
+    return updated_response
+
+
+def persist_response_proposals_without_trace(
+    response: BaseModel,
+    *,
+    app_settings: Settings,
+    request_id: str,
+    source_endpoint: str,
+) -> tuple[BaseModel, list[dict]]:
+    suggestions = getattr(response, "proposal_suggestions", [])
+    if not suggestions:
+        return response, []
+    records = ProposalStore(app_settings.index_db_path).create_from_suggestions(
+        suggestions,
+        source_request_id=request_id,
+        source_trace_id=request_id,
+        source_endpoint=source_endpoint,
+    )
+    updated_suggestions = suggestions_with_proposal_ids(suggestions, records)
+    response_updates: dict[str, object] = {"proposal_suggestions": updated_suggestions}
+    planning_review = getattr(response, "planning_review", None)
+    if planning_review is not None:
+        response_updates["planning_review"] = planning_review.model_copy(
+            update={"proposal_suggestions": updated_suggestions}
+        )
+    updated_response = response.model_copy(update=response_updates)
+    return updated_response, [record.model_dump() for record in records]
+
+
+def suggestions_with_proposal_ids(
+    suggestions: list[ProposalSuggestion],
+    records: list[ProposalRecord],
+) -> list[ProposalSuggestion]:
+    updated: list[ProposalSuggestion] = []
+    for index, suggestion in enumerate(suggestions):
+        if index < len(records):
+            updated.append(suggestion.model_copy(update={"proposal_id": records[index].proposal_id}))
+        else:
+            updated.append(suggestion)
+    return updated
 
 
 @app.post("/trace/get", dependencies=[Depends(require_api_key)])
@@ -391,6 +534,12 @@ async def agent_chat(
             trace_id=request.request_id,
         )
         response = response.model_copy(update={"retrieval_context": retrieval_context})
+        response, persisted_proposals = persist_response_proposals_without_trace(
+            response,
+            app_settings=app_settings,
+            request_id=request.request_id,
+            source_endpoint="/agent/chat",
+        )
         trace_store.save(
             {
                 **trace_payload,
@@ -399,6 +548,7 @@ async def agent_chat(
                     "text": provider_result.text,
                     "token_usage": provider_result.token_usage,
                 },
+                "persisted_proposals": persisted_proposals,
                 "response": response.model_dump(),
             },
             trace_id=request.request_id,
@@ -410,6 +560,7 @@ async def agent_chat(
             conversation_id=request.conversation_id or request.request_id,
             assistant_message="Agent 请求失败，没有生成文件操作。",
             actions=[],
+            proposal_suggestions=[],
             warnings=[str(exc)],
             trace_id=request.request_id,
             retrieval_context=retrieval_context,
@@ -475,6 +626,14 @@ async def _run_generation(
             trace_id=request.request_id,
             token_usage=token_usage,
         )
+        response = persist_response_proposals(
+            response,
+            app_settings=app_settings,
+            trace_store=trace_store,
+            request_id=request.request_id,
+            source_endpoint="/rewrite" if request.mode == "rewrite" else "/generate",
+            trace_response_key="response",
+        )
         trace_store.save(
             {
                 **trace_payload,
@@ -521,13 +680,21 @@ async def _run_continue_generation(
             api_key=app_settings.openai_api_key,
             base_url=app_settings.openai_base_url,
         )
-        return await run_continue_writing_graph(
+        response = await run_continue_writing_graph(
             request,
             provider=provider,
             retriever=build_hybrid_retriever(app_settings),
             model=app_settings.openai_model,
             max_output_tokens=request.max_output_tokens or app_settings.max_output_tokens,
             trace_store=trace_store,
+        )
+        return persist_response_proposals(
+            response,
+            app_settings=app_settings,
+            trace_store=trace_store,
+            request_id=request.request_id,
+            source_endpoint="/generate",
+            trace_response_key="final_response",
         )
     except Exception as exc:
         response = GenerationResponse(

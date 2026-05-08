@@ -14,6 +14,7 @@ import {
 import { NovelForgeApi } from "./api";
 import { requestEditAuthorization } from "./authorization";
 import { NovelForgeChatView, VIEW_TYPE_NOVEL_FORGE_CHAT } from "./chat-view";
+import { NovelForgeProposalsView, VIEW_TYPE_NOVEL_FORGE_PROPOSALS } from "./proposals-view";
 import { runProjectInitialization } from "./project-init";
 import {
   AuthorizationDecision,
@@ -92,9 +93,16 @@ export default class NovelForgePlugin extends Plugin {
       VIEW_TYPE_NOVEL_FORGE_CHAT,
       (leaf) => new NovelForgeChatView(leaf, this)
     );
+    this.registerView(
+      VIEW_TYPE_NOVEL_FORGE_PROPOSALS,
+      (leaf) => new NovelForgeProposalsView(leaf, this)
+    );
 
     this.addRibbonIcon("bot", "NovelForge Chat", () => {
       void this.activateChatView();
+    });
+    this.addRibbonIcon("list-checks", "NovelForge Proposals", () => {
+      void this.activateProposalsView();
     });
 
     this.addCommand({
@@ -102,6 +110,14 @@ export default class NovelForgePlugin extends Plugin {
       name: "NovelForge: Open Agent Chat",
       callback: () => {
         void this.activateChatView();
+      },
+    });
+
+    this.addCommand({
+      id: "novel-forge-open-proposals",
+      name: "NovelForge: Open Proposals",
+      callback: () => {
+        void this.activateProposalsView();
       },
     });
 
@@ -142,6 +158,7 @@ export default class NovelForgePlugin extends Plugin {
 
   async onunload() {
     this.app.workspace.detachLeavesOfType(VIEW_TYPE_NOVEL_FORGE_CHAT);
+    this.app.workspace.detachLeavesOfType(VIEW_TYPE_NOVEL_FORGE_PROPOSALS);
   }
 
   async activateChatView() {
@@ -150,6 +167,15 @@ export default class NovelForgePlugin extends Plugin {
     if (!leaf) {
       leaf = this.app.workspace.getRightLeaf(false) ?? this.app.workspace.getLeaf(true);
       await leaf.setViewState({ type: VIEW_TYPE_NOVEL_FORGE_CHAT, active: true });
+    }
+    this.app.workspace.revealLeaf(leaf);
+  }
+
+  async activateProposalsView() {
+    let leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_NOVEL_FORGE_PROPOSALS)[0];
+    if (!leaf) {
+      leaf = this.app.workspace.getRightLeaf(false) ?? this.app.workspace.getLeaf(true);
+      await leaf.setViewState({ type: VIEW_TYPE_NOVEL_FORGE_PROPOSALS, active: true });
     }
     this.app.workspace.revealLeaf(leaf);
   }

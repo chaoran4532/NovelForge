@@ -4,13 +4,13 @@
 
 ## 当前结论
 
-架构文档中的步骤 10：
+架构文档中的步骤 11：
 
 ```text
-规划类 Agent Workflow：/planning/expand 和 /planning/reconcile
+Proposal 机制：新实体、新事实、新关系先进入待确认
 ```
 
-当前已经完成规划类 Agent Workflow 最小闭环。
+当前已经完成 Proposal 机制最小闭环。
 
 已落地内容：
 
@@ -18,7 +18,7 @@
 - `/health` 返回当前 SQLite 索引库路径、Chroma 路径和 embedding model。
 - `/sync/plan`：计算文件 hash diff、删除/跳过/待索引统计和预估 chunk/entity/mention/planning_asset 数量。
 - `/sync/apply`：事务内写入 SQLite 派生索引，并维护 FTS5 chunk 索引；配置 embedding key 后同步 ChromaDB chunk embeddings。
-- SQLite 表：`files`、`chunks`、`entities`、`mentions`、`planning_assets`、`planning_edges`、`chunks_fts`、`schema_meta`。
+- SQLite 表：`files`、`chunks`、`entities`、`mentions`、`planning_assets`、`planning_edges`、`chunks_fts`、`proposals`、`schema_meta`。
 - Markdown parser：简单 frontmatter、heading/段落 chunking、wikilink、规划资产 metadata。
 - Planning edges：支持规划正文 `[[wikilink]]` 实体边、可选 `parents` / `related_plotlines` 和保守基础层级推断。
 - `/retrieve/planning-context`：按当前文件、asset id 或卷/章/场景编号返回 seed assets、上游 assets 和 edges。
@@ -31,15 +31,17 @@
 - `/generate mode=continue`：已接入 ContinueWritingGraph，执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
 - Planning Constraints：从 Hybrid RAG 的 planning assets 和 top hits 中提取章节目标、场景列表、scene beat 等结构化约束，并单独注入 Writer / Planning Reviewer prompt。
 - Planning Reviewer：确定性检查 + 同模型轻量 JSON reviewer；`warning` 保持 `patch.auto_apply=true`，`fail` 或非法 JSON 返回 `partial_success` 且 `patch.auto_apply=false`。
-- `proposal_suggestions`：正文偏离规划时返回最小 `planning_deviation` 建议；只进入 response 和 trace，不写 vault / SQLite。
+- `proposal_suggestions`：已可持久化到 SQLite `proposals` 表，支持 `planning_deviation`、`planning_asset_update`、`new_entity`、`new_alias`、`new_fact`、`new_relation`。
+- `/proposals/list`、`/proposals/accept`、`/proposals/reject`：待确认 proposal 列表、接纳和拒绝接口；accept 不直接写 vault。
 - 中文关键词：同步时生成 2/3 字 n-gram 增强 token，可命中 `秘火`、`玄铁令` 等连续中文短词。
 - 插件命令：`NovelForge: Sync SQLite Index`。
 - Chat 面板工具栏入口：数据库按钮。
 - Agent Chat slash 命令：`/expand scenes`、`/expand beats`、`/reconcile` 复用规划 workflow，并用现有工具卡片授权写入。
+- Proposal 面板：插件新增 `NovelForge Proposals` view，可刷新 pending proposals、授权执行 accept actions、接受或拒绝。
 - 插件 dirty 队列：监听 create/modify/delete/rename 和 metadata cache changed。
 - 项目初始化和 Agent 工具写入成功后，相关 Markdown 文件会进入 dirty 队列。
 
-实现路径为插件端收集 Markdown 文件内容和 hash，调用 `/sync/plan` 后再调用 `/sync/apply`。后端在同步后维护 chunks/entities/mentions/planning_assets/planning_edges/chunks_fts，并在配置 embedding provider 后维护 ChromaDB 向量索引；规划上下文通过 `/retrieve/planning-context` 调试检索，关键词召回通过 `/search_fts` 调试检索，语义召回通过 `/search_vector` 调试检索，Hybrid RAG 通过 `/retrieve/context` 组合召回并打包上下文。`/agent/chat` 和 `/generate mode=continue` 已消费 Hybrid RAG；后端只写派生索引和 trace，不直接写 Obsidian vault。
+实现路径为插件端收集 Markdown 文件内容和 hash，调用 `/sync/plan` 后再调用 `/sync/apply`。后端在同步后维护 chunks/entities/mentions/planning_assets/planning_edges/chunks_fts，并在配置 embedding provider 后维护 ChromaDB 向量索引；规划上下文通过 `/retrieve/planning-context` 调试检索，关键词召回通过 `/search_fts` 调试检索，语义召回通过 `/search_vector` 调试检索，Hybrid RAG 通过 `/retrieve/context` 组合召回并打包上下文。`/agent/chat` 和 `/generate mode=continue` 已消费 Hybrid RAG；后端只写派生索引、proposal 状态和 trace，不直接写 Obsidian vault。
 
 ## 已完成垂直切片
 
@@ -47,6 +49,7 @@
 - `server/`：FastAPI 本地服务，使用 OpenAI-compatible provider。
 - `/health`：服务健康检查。
 - `/agent/chat`：Agent Chat 主入口，返回回复、actions、warnings、trace。
+- `/proposals/list`、`/proposals/accept`、`/proposals/reject`：Proposal 管理接口。
 - `/generate`：continue 路径已接入 ContinueWritingGraph，返回 insert patch、retrieval_context、planning_review 和 trace。
 - `/planning/expand`：规划扩展 workflow。
 - `/planning/reconcile`：规划 reconcile workflow。
@@ -57,12 +60,13 @@
 - `/search_fts`：SQLite FTS5 关键词检索。
 - `/search_vector`：ChromaDB 向量检索。
 - `/retrieve/context`：Hybrid RAG context packing。
+- `NovelForge Proposals`：Obsidian 待确认 proposal 面板。
 - Agent Chat 上下文：当前文件、选区、附近正文、vault 文件列表、显式 `@file` 文件全文。
 - Continue Writing Graph：Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder、Trace Payload。
 - 写入授权：`Write`、`Edit`、`CreateFolder`、`Delete` 工具卡片。
 - Agent Chat 开发模式：基于 `/trace/get` 展示请求完成后的 request、retrieval context、prompt、provider result、response 和 raw trace JSON。
 - 项目初始化：Markdown 规划骨架和模板。
-- SQLite 基础索引：files、chunks、wikilink entities、mentions、frontmatter planning_assets、wikilink-driven planning_edges、chunks_fts。
+- SQLite 基础索引：files、chunks、wikilink entities、mentions、frontmatter planning_assets、wikilink-driven planning_edges、chunks_fts、proposals。
 - ChromaDB 向量索引：chunk documents、OpenAI-compatible embeddings、SQLite metadata 绑定。
 - 基础验证：后端测试和插件构建可通过。
 
@@ -80,7 +84,7 @@
 
 | 架构目标 | 当前状态 |
 | --- | --- |
-| `chunks_fts` | 已实现，schema version 3 |
+| `chunks_fts` | 已实现，当前 SQLite schema version 4 |
 | FTS 同步 | 已实现，upsert/delete 会维护 FTS row，缺失时可重建 |
 | BM25 查询 | 已实现 `/search_fts`，返回 `score = -bm25(...)` |
 | 按实体名 / 别名 / 原文关键词 / 规划资产标题召回 | 已实现基础召回，wikilink 实体名/别名进入索引 |
@@ -127,7 +131,7 @@
 | 章节目标 / 场景 / beat 直接约束正文生成 | 已实现，ContinueWritingGraph 提取 `planning_constraints` 并注入 Writer prompt |
 | Planning Reviewer 检查段落是否偏离规划 | 已实现，Reviewer prompt 明确检查 chapter_goal、scene_list / scene 和 scene_beat |
 | trace 记录上游规划证据 | 已实现，trace 记录 retrieval response、`planning_constraints`、reviewer prompt 和 planning review |
-| 正文偏离规划 warning / proposal 入口 | 已实现最小入口：`proposal_suggestions` 仅返回 `planning_deviation`，不写 vault / SQLite |
+| 正文偏离规划 warning / proposal 入口 | 已实现，`planning_deviation` suggestion 现在会进入步骤 11 的 pending proposal 存储 |
 | Obsidian_test 覆盖 | 已实现，样例 beat 包含偏离约束，并有集成测试断言 planning constraints 与 proposal suggestion |
 
 ## 步骤 10 验收对照
@@ -140,6 +144,18 @@
 | Agent Chat 触发规划 workflow | 已实现 slash 命令 `/expand scenes`、`/expand beats`、`/reconcile` |
 | trace 可审计 | 已实现，记录 request、retrieval context、prompt、provider result 和 response |
 | Obsidian_test 覆盖 | 已实现，测试同步样例库后调用 `/planning/reconcile` 并断言规划 action 与 trace |
+
+## 步骤 11 验收对照
+
+| 架构目标 | 当前状态 |
+| --- | --- |
+| proposal 持久化 | 已实现 SQLite `proposals` 表，保存类型、状态、payload、证据、accept actions 和来源 trace |
+| `/proposals/list` | 已实现，支持 status 和 proposal_type 过滤，默认 pending |
+| `/proposals/accept` / `/proposals/reject` | 已实现，只更新 proposal 状态，不直接写 vault |
+| 自动入库 | 已实现，`/generate continue`、`/planning/*`、`/agent/chat` 的合法 proposal suggestions 会入库并回填 `proposal_id` |
+| 新实体 accept action | 已实现，`new_entity` 可生成默认 Markdown `create_file` action；其他类型没有安全 action 时提示手动处理 |
+| Obsidian proposal 面板 | 已实现最小视图，可刷新 pending、授权执行 accept actions、接受或拒绝 |
+| Obsidian_test 覆盖 | 已实现，Phase 11 样例验证新实体 proposal 来自样例库上下文并生成 accept action |
 
 ## 当前限制
 
@@ -159,13 +175,14 @@
 - `/generate continue` 目前是本地确定性 orchestrator，不引入 LangGraph。
 - Planning Reviewer 是轻量审阅，不等同完整 Consistency Reviewer。
 - 缺少章节目标 / 场景 / beat 时不阻断续写，只返回 warnings 并进入 trace。
-- 完整 proposal 存储、Auto Linker、facts 时间线和完整 Consistency Reviewer 仍未实现；当前只有 response / trace 级 `proposal_suggestions`。
+- Proposal 机制已实现最小闭环，但“编辑后接受”“合并到已有实体”和复杂冲突合并 UI 尚未实现。
+- Auto Linker、facts 时间线和完整 Consistency Reviewer 仍未实现。
 - 会话授权只保存在插件内存中。
 
 ## 下一阶段优先级
 
-1. Proposal 机制：新实体、新事实、新关系先进入待确认。
-2. Auto Linker、facts 时间线和完整 Consistency Reviewer。
+1. Auto Linker、facts 时间线和完整 Consistency Reviewer。
+2. Proposal 机制增强：编辑后接受、合并到已有实体、冲突合并 UI。
 3. 规划 workflow 扩展到 Project / World / Series / Volume / Arc / Plotline。
 
 ## 验证记录
@@ -179,5 +196,5 @@ cd plugin && npm run build
 
 结果：
 
-- 后端测试：`49 passed, 1 skipped`。
+- 后端测试：`55 passed, 1 skipped`。
 - 插件构建：TypeScript 检查和 esbuild production build 成功。
