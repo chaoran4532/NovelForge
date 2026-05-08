@@ -1,6 +1,6 @@
 import json
 
-from novel_forge_server.agent import parse_agent_response
+from novel_forge_server.agent import build_agent_messages, parse_agent_response
 from novel_forge_server.schemas import AgentChatRequest, AgentContextFile, AgentKnownContextFile, ChatMessage
 
 
@@ -98,3 +98,35 @@ def test_agent_prompt_keeps_long_content_out_of_assistant_message():
     assert "assistant_message 必须简短" in AGENT_SYSTEM_PROMPT
     assert "create_file.content" in AGENT_SYSTEM_PROMPT
     assert "完整可解析 JSON" in AGENT_SYSTEM_PROMPT
+
+
+def test_agent_prompt_omits_hash_metadata():
+    request = AgentChatRequest(
+        request_id="req-agent-3",
+        messages=[ChatMessage(role="user", content="润色 @设定/人物.md")],
+        current_file="第一卷/第1章.md",
+        active_file_content="当前正文",
+        active_file_hash="chapter-hash",
+        context_files=[
+            AgentContextFile(
+                path="设定/人物.md",
+                content="人物设定",
+                content_hash="lore-hash",
+                reason="mention",
+            )
+        ],
+        known_context_files=[
+            AgentKnownContextFile(path="设定/上轮.md", content_hash="known-hash")
+        ],
+    )
+
+    messages = build_agent_messages(request)
+    prompt = messages[1]["content"]
+
+    assert "当前文件 SHA-256" not in prompt
+    assert "chapter-hash" not in prompt
+    assert "lore-hash" not in prompt
+    assert "known-hash" not in prompt
+    assert "reason: mention" not in prompt
+    assert "--- file: 设定/人物.md" in prompt
+    assert "--- file: 第一卷/第1章.md" in prompt

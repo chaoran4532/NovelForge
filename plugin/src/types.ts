@@ -1,9 +1,14 @@
+export type NovelForgeUiMode = "user" | "developer";
+export type TraceLoadState = "idle" | "loading" | "loaded" | "error";
+export type TracePayload = Record<string, unknown>;
+
 export interface NovelForgeSettings {
   serverUrl: string;
   serverApiKey: string;
   defaultModelNote: string;
   maxOutputTokens: number;
   nearbyLineRadius: number;
+  uiMode: NovelForgeUiMode;
 }
 
 export const DEFAULT_SETTINGS: NovelForgeSettings = {
@@ -12,6 +17,7 @@ export const DEFAULT_SETTINGS: NovelForgeSettings = {
   defaultModelNote: "Configured on the local FastAPI server",
   maxOutputTokens: 6000,
   nearbyLineRadius: 20,
+  uiMode: "user",
 };
 
 export interface CursorPosition {

@@ -15,7 +15,10 @@ import {
   AgentContextFile,
   AgentKnownContextFile,
   ChatMessage,
+  NovelForgeUiMode,
   RetrieveContextResponse,
+  TraceLoadState,
+  TracePayload,
   TokenUsage,
 } from "./types";
 import { getNearbyText, randomId, sha256 } from "./utils";
@@ -38,6 +41,9 @@ interface ViewChatMessage extends ChatMessage {
   traceId?: string | null;
   tokenUsage?: TokenUsage;
   retrievalContext?: RetrieveContextResponse | null;
+  tracePayload?: TracePayload | null;
+  traceLoadState?: TraceLoadState;
+  traceError?: string;
   durationMs?: number;
   isPending?: boolean;
 }
@@ -99,6 +105,7 @@ export class NovelForgeChatView extends ItemView {
     titleTextEl.createDiv({ text: "Agent chat powered by the local server", cls: "novel-forge-shell-subtitle" });
 
     const headerActionsEl = headerEl.createDiv({ cls: "novel-forge-shell-actions" });
+    this.renderModeToggle(headerActionsEl);
     new Setting(headerActionsEl)
       .addButton((button) =>
         button
@@ -228,6 +235,9 @@ export class NovelForgeChatView extends ItemView {
         this.consumeChunk(assistantMessage, chunk);
       }
       assistantMessage.durationMs = Date.now() - startedAt;
+      if (this.plugin.settings.uiMode === "developer" && assistantMessage.traceId) {
+        await this.loadTraceForMessage(assistantMessage);
+      }
     } catch (error) {
       assistantMessage.content = `请求失败：${error instanceof Error ? error.message : String(error)}`;
       assistantMessage.warnings = [assistantMessage.content];
@@ -262,6 +272,58 @@ export class NovelForgeChatView extends ItemView {
     this.messages.push(assistantMessage);
     this.renderMessages();
     this.updateContextRow();
+  }
+
+  private renderModeToggle(containerEl: HTMLElement) {
+    const modeToggleEl = containerEl.createDiv({ cls: "novel-forge-mode-toggle" });
+    this.renderModeButton(modeToggleEl, "user", "用户", "用户模式：保持常规聊天界面");
+    this.renderModeButton(modeToggleEl, "developer", "开发", "开发模式：显示后端 trace 中间过程");
+  }
+
+  private renderModeButton(containerEl: HTMLElement, mode: NovelForgeUiMode, label: string, tooltip: string) {
+    const buttonEl = containerEl.createEl("button", {
+      cls: `novel-forge-mode-button${this.plugin.settings.uiMode === mode ? " is-active" : ""}`,
+      text: label,
+    });
+    buttonEl.setAttribute("type", "button");
+    buttonEl.setAttribute("aria-pressed", String(this.plugin.settings.uiMode === mode));
+    buttonEl.setAttribute("aria-label", tooltip);
+    buttonEl.setAttribute("title", tooltip);
+    buttonEl.addEventListener("click", async () => {
+      if (this.plugin.settings.uiMode === mode) {
+        return;
+      }
+      this.plugin.settings.uiMode = mode;
+      await this.plugin.saveSettings();
+      await this.onOpen();
+      if (mode === "developer") {
+        await this.loadMissingDeveloperTraces();
+      }
+    });
+  }
+
+  private async loadMissingDeveloperTraces() {
+    const messagesWithTrace = this.messages.filter(
+      (message) => message.role === "assistant" && message.traceId && !message.tracePayload && message.traceLoadState !== "loading"
+    );
+    for (const message of messagesWithTrace) {
+      await this.loadTraceForMessage(message);
+    }
+  }
+
+  private async loadTraceForMessage(message: ViewChatMessage) {
+    message.traceLoadState = "loading";
+    message.traceError = undefined;
+    this.renderMessages();
+    try {
+      message.tracePayload = await new NovelForgeApi(this.plugin.settings).getTrace(message.traceId ?? "");
+      message.traceLoadState = "loaded";
+    } catch (error) {
+      message.tracePayload = null;
+      message.traceLoadState = "error";
+      message.traceError = error instanceof Error ? error.message : String(error);
+    }
+    this.renderMessages();
   }
 
   private async *queryNovelForge(request: Record<string, any>): AsyncGenerator<NovelForgeStreamChunk> {
@@ -558,16 +620,231 @@ export class NovelForgeChatView extends ItemView {
         this.renderWriteToolBlock(contentEl, toolCall);
       }
 
-      if (message.role === "assistant" && message.retrievalContext) {
-        this.renderRetrievalDebugBlock(contentEl, message.retrievalContext);
-      }
-
-      if (message.role === "assistant" && (message.traceId || message.tokenUsage || message.durationMs !== undefined)) {
-        this.renderAssistantFooter(contentEl, message);
+      if (message.role === "assistant") {
+        if (this.plugin.settings.uiMode === "developer") {
+          this.renderDeveloperModeMessageExtras(contentEl, message);
+        } else {
+          this.renderUserModeMessageExtras(contentEl, message);
+        }
       }
     }
 
     this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+  }
+
+  private renderUserModeMessageExtras(containerEl: HTMLElement, message: ViewChatMessage) {
+    if (message.retrievalContext) {
+      this.renderRetrievalDebugBlock(containerEl, message.retrievalContext);
+    }
+    if (message.traceId || message.tokenUsage || message.durationMs !== undefined) {
+      this.renderAssistantFooter(containerEl, message);
+    }
+  }
+
+  private renderDeveloperModeMessageExtras(containerEl: HTMLElement, message: ViewChatMessage) {
+    if (message.traceId || message.tokenUsage || message.durationMs !== undefined) {
+      this.renderAssistantFooter(containerEl, message);
+    }
+    if (message.traceId || message.traceLoadState || message.tracePayload || message.traceError) {
+      this.renderTraceViewer(containerEl, message);
+    }
+  }
+
+  private renderTraceViewer(containerEl: HTMLElement, message: ViewChatMessage) {
+    const viewerEl = containerEl.createEl("details", { cls: "novel-forge-trace-viewer", attr: { open: "" } });
+    const summaryEl = viewerEl.createEl("summary", { cls: "novel-forge-trace-summary" });
+    const iconEl = summaryEl.createSpan({ cls: "novel-forge-trace-icon" });
+    setIcon(iconEl, "bug");
+    summaryEl.createSpan({
+      text: message.traceId ? `开发 Trace ${message.traceId}` : "开发 Trace",
+      cls: "novel-forge-trace-title",
+    });
+    summaryEl.createSpan({
+      text: message.traceLoadState ?? "idle",
+      cls: `novel-forge-trace-state state-${message.traceLoadState ?? "idle"}`,
+    });
+
+    if (!message.traceId) {
+      viewerEl.createDiv({ text: "No trace id was returned for this message.", cls: "novel-forge-trace-empty" });
+      return;
+    }
+    if (message.traceLoadState === "loading") {
+      viewerEl.createDiv({ text: "Loading trace...", cls: "novel-forge-trace-empty" });
+      return;
+    }
+    if (message.traceLoadState === "error") {
+      viewerEl.createDiv({
+        text: `Trace load failed: ${message.traceError ?? "unknown error"}`,
+        cls: "novel-forge-trace-error",
+      });
+      return;
+    }
+    if (!message.tracePayload) {
+      viewerEl.createDiv({ text: "Trace has not been loaded yet.", cls: "novel-forge-trace-empty" });
+      return;
+    }
+
+    const trace = message.tracePayload;
+    const request = getRecord(trace, "request");
+    const retrievalContext = getRecord(trace, "retrieval_context") ?? getRecord(getRecord(trace, "retrieval"), "response");
+    const providerResult = getRecord(trace, "provider_result");
+    const response = getRecord(trace, "response") ?? getRecord(trace, "final_response");
+    const error = getRecord(trace, "error");
+    const promptMessages = getArray(trace, "prompt");
+
+    this.renderTraceMetadata(viewerEl, trace, request, promptMessages);
+    this.renderTraceStage(viewerEl, "request", "Request", "file-input", request, (stageEl) => {
+      this.renderJsonDetails(stageEl, "Request JSON", request, true);
+    });
+    this.renderTraceStage(viewerEl, "retrieval", "Retrieval Context", "search", retrievalContext, (stageEl) => {
+      this.renderTraceRetrieval(stageEl, retrievalContext);
+    });
+    this.renderTraceStage(viewerEl, "prompt", "Prompt", "message-square-text", promptMessages, (stageEl) => {
+      this.renderTracePrompt(stageEl, promptMessages);
+    });
+    this.renderTraceStage(viewerEl, "provider", "Provider Result", "cpu", providerResult, (stageEl) => {
+      this.renderTraceProvider(stageEl, providerResult);
+    });
+    this.renderTraceStage(viewerEl, "response", "Response", "check-circle-2", response, (stageEl) => {
+      this.renderTraceResponse(stageEl, response);
+    });
+    if (error) {
+      this.renderTraceStage(viewerEl, "error", "Error", "alert-triangle", error, (stageEl) => {
+        this.renderJsonDetails(stageEl, "Error JSON", error, true);
+      });
+    }
+    this.renderJsonDetails(viewerEl, "Raw trace JSON", trace, false);
+  }
+
+  private renderTraceMetadata(
+    containerEl: HTMLElement,
+    trace: TracePayload,
+    request: Record<string, unknown> | null,
+    promptMessages: unknown[]
+  ) {
+    const metadataEl = containerEl.createDiv({ cls: "novel-forge-trace-metadata" });
+    const contextFiles = getArray(request, "context_files");
+    const vaultFiles = getArray(request, "vault_files");
+    const items: Array<[string, string]> = [
+      ["trace_id", formatUnknown(trace.trace_id)],
+      ["created_at", formatUnknown(trace.created_at)],
+      ["model", formatUnknown(trace.model)],
+      ["current_file", formatUnknown(request?.current_file)],
+      ["context_files", String(contextFiles.length)],
+      ["vault_files", String(vaultFiles.length)],
+      ["prompt_messages", String(promptMessages.length)],
+      ["max_output_tokens", formatUnknown(request?.max_output_tokens)],
+    ];
+
+    for (const [label, value] of items) {
+      const itemEl = metadataEl.createDiv({ cls: "novel-forge-trace-meta-item" });
+      itemEl.createDiv({ text: label, cls: "novel-forge-trace-meta-label" });
+      itemEl.createDiv({ text: value, cls: "novel-forge-trace-meta-value" });
+    }
+  }
+
+  private renderTraceStage(
+    containerEl: HTMLElement,
+    stageKey: string,
+    title: string,
+    icon: string,
+    data: unknown,
+    renderBody: (stageEl: HTMLElement) => void
+  ) {
+    const stageEl = containerEl.createEl("details", {
+      cls: `novel-forge-trace-stage ${data ? "has-data" : "is-empty"}`,
+    });
+    if (data) {
+      stageEl.setAttribute("open", "");
+    }
+    stageEl.dataset.stage = stageKey;
+    const summaryEl = stageEl.createEl("summary", { cls: "novel-forge-trace-stage-summary" });
+    const iconEl = summaryEl.createSpan({ cls: "novel-forge-trace-stage-icon" });
+    setIcon(iconEl, icon);
+    summaryEl.createSpan({ text: title, cls: "novel-forge-trace-stage-title" });
+    summaryEl.createSpan({ text: data ? "captured" : "missing", cls: "novel-forge-trace-stage-status" });
+    if (!data) {
+      stageEl.createDiv({ text: "This trace does not contain this stage.", cls: "novel-forge-trace-empty" });
+      return;
+    }
+    renderBody(stageEl);
+  }
+
+  private renderTraceRetrieval(containerEl: HTMLElement, retrieval: Record<string, unknown> | null) {
+    if (!retrieval) {
+      return;
+    }
+    const warnings = stringArray(retrieval.warnings);
+    const hits = getArray(retrieval, "hits");
+    const assets = getArray(retrieval, "planning_assets");
+    const headerEl = containerEl.createDiv({ cls: "novel-forge-trace-section-line" });
+    headerEl.createSpan({ text: `status: ${formatUnknown(retrieval.status)}` });
+    headerEl.createSpan({ text: `${hits.length} hits` });
+    headerEl.createSpan({ text: `${assets.length} assets` });
+    if (warnings.length > 0) {
+      containerEl.createDiv({ text: warnings.join("; "), cls: "novel-forge-trace-warning" });
+    }
+    this.renderTextDetails(containerEl, "Packed context", formatUnknown(retrieval.packed_context), false);
+    this.renderJsonDetails(containerEl, "Hits", hits, false);
+    this.renderJsonDetails(containerEl, "Planning assets", assets, false);
+  }
+
+  private renderTracePrompt(containerEl: HTMLElement, promptMessages: unknown[]) {
+    if (promptMessages.length === 0) {
+      containerEl.createDiv({ text: "No prompt messages found.", cls: "novel-forge-trace-empty" });
+      return;
+    }
+    promptMessages.forEach((item, index) => {
+      const message = asRecord(item);
+      const detailsEl = containerEl.createEl("details", { cls: "novel-forge-trace-prompt-message" });
+      const role = formatUnknown(message?.role ?? `message ${index + 1}`);
+      detailsEl.createEl("summary", { text: `${index + 1}. ${role}` });
+      this.renderTextDetails(detailsEl, "Content", formatUnknown(message?.content), true);
+    });
+  }
+
+  private renderTraceProvider(containerEl: HTMLElement, providerResult: Record<string, unknown> | null) {
+    if (!providerResult) {
+      return;
+    }
+    const modelLineEl = containerEl.createDiv({ cls: "novel-forge-trace-section-line" });
+    modelLineEl.createSpan({ text: `model: ${formatUnknown(providerResult.model)}` });
+    this.renderTextDetails(containerEl, "Model output", formatUnknown(providerResult.text), true);
+    this.renderJsonDetails(containerEl, "Token usage", providerResult.token_usage, false);
+    this.renderJsonDetails(containerEl, "Raw provider payload", providerResult.raw, false);
+  }
+
+  private renderTraceResponse(containerEl: HTMLElement, response: Record<string, unknown> | null) {
+    if (!response) {
+      return;
+    }
+    const statusLineEl = containerEl.createDiv({ cls: "novel-forge-trace-section-line" });
+    statusLineEl.createSpan({ text: `status: ${formatUnknown(response.status)}` });
+    statusLineEl.createSpan({ text: `actions: ${getArray(response, "actions").length}` });
+    this.renderTextDetails(containerEl, "Assistant message", formatUnknown(response.assistant_message), true);
+    this.renderJsonDetails(containerEl, "Actions", response.actions, false);
+    this.renderJsonDetails(containerEl, "Warnings", response.warnings, false);
+    this.renderJsonDetails(containerEl, "Response JSON", response, false);
+  }
+
+  private renderTextDetails(containerEl: HTMLElement, title: string, text: string, open: boolean) {
+    const detailsEl = containerEl.createEl("details", { cls: "novel-forge-trace-details" });
+    if (open) {
+      detailsEl.setAttribute("open", "");
+    }
+    detailsEl.createEl("summary", { text: title });
+    const preEl = detailsEl.createEl("pre", { cls: "novel-forge-trace-pre" });
+    preEl.setText(text || "(empty)");
+  }
+
+  private renderJsonDetails(containerEl: HTMLElement, title: string, value: unknown, open: boolean) {
+    const detailsEl = containerEl.createEl("details", { cls: "novel-forge-trace-details" });
+    if (open) {
+      detailsEl.setAttribute("open", "");
+    }
+    detailsEl.createEl("summary", { text: title });
+    const preEl = detailsEl.createEl("pre", { cls: "novel-forge-trace-pre" });
+    preEl.setText(stringifyUnknown(value));
   }
 
   private renderRetrievalDebugBlock(containerEl: HTMLElement, retrieval: RetrieveContextResponse) {
@@ -729,6 +1006,55 @@ export class NovelForgeChatView extends ItemView {
 function renderPlainTextBlock(containerEl: HTMLElement, text: string) {
   const blockEl = containerEl.createDiv({ cls: "novel-forge-text-block" });
   blockEl.setText(text);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  return value as Record<string, unknown>;
+}
+
+function getRecord(container: unknown, key: string): Record<string, unknown> | null {
+  const record = asRecord(container);
+  return record ? asRecord(record[key]) : null;
+}
+
+function getArray(container: unknown, key: string): unknown[] {
+  const record = asRecord(container);
+  const value = record?.[key];
+  return Array.isArray(value) ? value : [];
+}
+
+function stringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.map((item) => formatUnknown(item)).filter((item) => item.length > 0);
+}
+
+function formatUnknown(value: unknown): string {
+  if (value === undefined || value === null) {
+    return "";
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  return stringifyUnknown(value);
+}
+
+function stringifyUnknown(value: unknown): string {
+  if (value === undefined) {
+    return "(undefined)";
+  }
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch (error) {
+    return String(value);
+  }
 }
 
 function renderToolDiff(containerEl: HTMLElement, toolCall: NovelForgeToolCall) {

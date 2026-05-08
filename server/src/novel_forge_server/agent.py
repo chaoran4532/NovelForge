@@ -49,15 +49,12 @@ def build_agent_messages(
         f"{message.role}: {message.content}" for message in request.messages[-12:]
     )
     context_files = _format_context_files(request)
-    known_context_files = "\n".join(
-        f"- {item.path} ({item.content_hash})" for item in request.known_context_files
-    ) or "(无)"
+    known_context_files = "\n".join(f"- {item.path}" for item in request.known_context_files) or "(无)"
     rag_context = retrieval_context.packed_context if retrieval_context and retrieval_context.packed_context else "(未检索到)"
     content = f"""当前 Obsidian vault 文件列表：
 {visible_files}
 
 当前文件：{request.current_file or "(无)"}
-当前文件 SHA-256：{request.active_file_hash or "(未提供)"}
 
 本轮新增或更新的已读文件内容：
 {context_files}
@@ -196,8 +193,6 @@ def _format_context_files(request: AgentChatRequest) -> str:
             "\n".join(
                 [
                     f"--- file: {context_file.path}",
-                    f"reason: {context_file.reason}",
-                    f"sha256: {context_file.content_hash}",
                     context_file.content or "(未提供内容)",
                     "--- end file",
                 ]

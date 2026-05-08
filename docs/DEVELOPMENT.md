@@ -13,7 +13,7 @@ docs/     架构、进度、API、开发与启动文档
 关键插件模块：
 
 - `plugin/src/main.ts`：插件入口、命令注册、设置页、续写/改写命令和 patch 应用。
-- `plugin/src/chat-view.ts`：Agent Chat 面板、`@file` 上下文、工具卡片渲染。
+- `plugin/src/chat-view.ts`：Agent Chat 面板、`@file` 上下文、工具卡片渲染、用户模式 RAG debug 和开发模式 trace viewer。
 - `plugin/src/project-init.ts`：小说项目初始化骨架和 Markdown 模板。
 - `plugin/src/file-ops.ts`：写入工具执行器。
 - `plugin/src/authorization.ts`：用户授权弹窗。
@@ -273,6 +273,16 @@ NovelForge: Rewrite Selection
    - `delete_file` -> `Delete`
 6. 用户授权后，插件通过 Obsidian vault API 写入。
 7. 后端保存 trace。
+8. 如果 Agent Chat 处于开发模式，插件会用响应中的 `trace_id` 继续调用 `POST /trace/get`，并在当前 assistant 消息下方展示完整 trace。
+
+## Agent Chat 开发模式
+
+Agent Chat 面板右上角有 `用户 / 开发` 模式切换：
+
+- 用户模式是默认模式，保留常规聊天、工具卡片、授权写入和折叠式 RAG debug panel。
+- 开发模式用于本地调试后端 agent 中间过程。每次 `/agent/chat` 返回后，插件会通过 `/trace/get` 拉取 trace，并展示 request、retrieval context、prompt、provider result、response、错误信息和原始 JSON。
+- 开发模式不是实时流式执行视图；它展示的是本次请求完成后后端已保存的 trace。
+- 如果 `/trace/get` 失败，面板只显示 trace 加载错误，不影响 assistant 回复、工具卡片和授权写入。
 
 ## 项目初始化实现
 
@@ -307,12 +317,16 @@ cd plugin && npm run build
 - 调用 `/retrieve/planning-context` 是否能从正文 `draft_chunk` 返回 scene beat、场景列表、章节目标、卷纲、系列大纲等上游 assets；场景列表文件不需要维护 `scene` frontmatter。
 - 调用 `/retrieve/context` 是否能返回 packed context、可解释 rerank reasons，并在 embedding 不可用时降级为 Planning Asset + FTS + graph。
 - Agent Chat 回复下方是否显示折叠式 RAG debug panel，且 prompt trace 中包含 `retrieval_context`。
+- Agent Chat 默认用户模式是否保持原有显示；切换到开发模式后，下一次回复下方是否显示 trace viewer。
+- 开发模式 trace viewer 是否能看到 request、retrieval context、prompt、provider result、response 和 raw trace JSON。
+- `/trace/get` 不可用或 trace 缺失时，开发模式是否只显示错误状态，且不影响聊天回复和 action 授权。
 - 真实 embedding smoke 可按需运行：`NOVEL_FORGE_RUN_REAL_EMBEDDING_TEST=1` 并配置 embedding key 后执行 `cd server && uv run pytest tests/test_retrieval.py -k real_embedding`。
 
 ## 当前工程边界
 
 - 后端不直接写 vault。
 - Agent Chat 当前不是流式响应。
+- Agent Chat 开发模式显示请求完成后的 trace，不显示实时执行事件流。
 - 初始化计划不写后端 trace。
 - SQLite 基础索引已支持 `files/chunks/entities/mentions/planning_assets/planning_edges/chunks_fts`，ChromaDB 已支持 chunk 向量索引；两者仍是派生索引。
 - Agent Chat 写入工具不以 `base_content_hash` 作为主要安全机制。

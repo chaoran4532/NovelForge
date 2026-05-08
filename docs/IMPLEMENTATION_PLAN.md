@@ -38,7 +38,7 @@ ContinueWritingGraph + Planning Reviewer + trace 跑通
 
 ## 已完成垂直切片
 
-- `plugin/`：Obsidian 插件入口、设置页、状态栏、Agent Chat 视图。
+- `plugin/`：Obsidian 插件入口、设置页、状态栏、Agent Chat 视图、用户模式 / 开发模式切换。
 - `server/`：FastAPI 本地服务，使用 OpenAI-compatible provider。
 - `/health`：服务健康检查。
 - `/agent/chat`：Agent Chat 主入口，返回回复、actions、warnings、trace。
@@ -53,6 +53,7 @@ ContinueWritingGraph + Planning Reviewer + trace 跑通
 - Agent Chat 上下文：当前文件、选区、附近正文、vault 文件列表、显式 `@file` 文件全文。
 - Continue Writing Graph：Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder、Trace Payload。
 - 写入授权：`Write`、`Edit`、`CreateFolder`、`Delete` 工具卡片。
+- Agent Chat 开发模式：基于 `/trace/get` 展示请求完成后的 request、retrieval context、prompt、provider result、response 和 raw trace JSON。
 - 项目初始化：Markdown 规划骨架和模板。
 - SQLite 基础索引：files、chunks、wikilink entities、mentions、frontmatter planning_assets、wikilink-driven planning_edges、chunks_fts。
 - ChromaDB 向量索引：chunk documents、OpenAI-compatible embeddings、SQLite metadata 绑定。
@@ -98,6 +99,7 @@ ContinueWritingGraph + Planning Reviewer + trace 跑通
 | rerank reasons | 已实现，返回可解释 `sources` / `reasons` |
 | context packing | 已实现，返回 `packed_context` 和 sections |
 | Agent Chat 接入 RAG | 已实现，trace 保存 retrieval context 和 prompt |
+| Agent Chat 开发模式 | 已实现，完成 `/agent/chat` 后读取 `/trace/get` 并展示完整 trace |
 | 无 embedding 降级 | 已实现，降级到 Planning Asset + FTS + graph |
 
 ## 步骤 8 验收对照
@@ -123,6 +125,7 @@ ContinueWritingGraph + Planning Reviewer + trace 跑通
 - 正文 chunk 与章节目标 / beat 的关联仍需要最低限度 `nf_type: draft_chunk`；完全普通正文的自动定位留到后续 Agent/RAG 阶段。
 - 暂无 GraphRAG。
 - `/agent/chat` 仍是一次性 HTTP JSON 响应，不是真流式。
+- Agent Chat 开发模式不是实时流式执行视图，只显示请求完成后保存的 trace。
 - Agent JSON 仍依赖模型遵守协议；当前通过较高输出预算降低截断风险。
 - Agent Chat 的 diff 是轻量预览，不是完整三路 merge。
 - `/generate continue` 目前是本地确定性 orchestrator，不引入 LangGraph。

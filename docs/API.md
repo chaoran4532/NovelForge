@@ -65,7 +65,7 @@ NovelForge: Open Agent Chat
 }
 ```
 
-`context_files` 会包含当前工作文件和显式 `@file` 引用的文件全文。`known_context_files` 当前主要为后续会话记忆扩展预留。
+`context_files` 会包含当前工作文件和显式 `@file` 引用的文件全文。`active_file_hash`、`content_hash` 和 `known_context_files.content_hash` 只用于后端解析 action 后补齐 `base_content_hash`，以及插件授权写入时做文件版本校验；这些哈希不会注入给模型看的 Agent prompt。`known_context_files` 当前主要为后续会话记忆扩展预留。
 
 ### 响应
 
@@ -96,6 +96,8 @@ NovelForge: Open Agent Chat
   }
 }
 ```
+
+`trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 request、RAG 检索、prompt、模型原始输出、action 解析结果和错误信息。
 
 ### Action 类型
 
@@ -587,4 +589,4 @@ NovelForge: Rewrite Selection
 }
 ```
 
-返回服务器保存的 JSON trace。
+返回服务器保存的 JSON trace。该接口也服务于 Obsidian 插件的开发模式 trace viewer，用于在 `/agent/chat` 完成后展示后端 agent 中间过程。开发模式只读取已保存 trace，不改变现有后端 API schema，也不是实时流式事件接口。

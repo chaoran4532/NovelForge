@@ -1,6 +1,6 @@
 import { requestUrl } from "obsidian";
 
-import { NovelForgeSettings } from "./types";
+import { NovelForgeSettings, TracePayload } from "./types";
 import { trimTrailingSlash } from "./utils";
 
 export class NovelForgeApi {
@@ -26,6 +26,10 @@ export class NovelForgeApi {
       body: JSON.stringify(body),
     });
     return response.json;
+  }
+
+  async getTrace(traceId: string): Promise<TracePayload> {
+    return this.postJson("/trace/get", { trace_id: traceId }) as Promise<TracePayload>;
   }
 
   private buildHeaders(): Record<string, string> {

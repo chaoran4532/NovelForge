@@ -71,6 +71,13 @@
   white-space: nowrap;
 }
 
+.novel-forge-shell-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
 .novel-forge-shell-actions .setting-item {
   padding: 0;
   border: 0;
@@ -78,6 +85,37 @@
 
 .novel-forge-shell-actions .setting-item-info {
   display: none;
+}
+
+.novel-forge-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  overflow: hidden;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 7px;
+  background: var(--background-secondary);
+}
+
+.novel-forge-mode-button {
+  min-width: 42px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  box-shadow: none;
+}
+
+.novel-forge-mode-button:hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+
+.novel-forge-mode-button.is-active {
+  color: var(--text-on-accent);
+  background: var(--interactive-accent);
 }
 
 .novel-forge-messages-wrapper {
@@ -476,6 +514,171 @@
   margin-top: 4px;
   color: var(--text-normal);
   white-space: pre-wrap;
+}
+
+.novel-forge-trace-viewer {
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-secondary);
+  font-size: 12px;
+}
+
+.novel-forge-trace-summary,
+.novel-forge-trace-stage-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  cursor: pointer;
+  color: var(--text-muted);
+}
+
+.novel-forge-trace-icon,
+.novel-forge-trace-stage-icon {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  color: var(--text-accent);
+}
+
+.novel-forge-trace-icon svg,
+.novel-forge-trace-stage-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.novel-forge-trace-title,
+.novel-forge-trace-stage-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-forge-trace-state,
+.novel-forge-trace-stage-status {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--background-primary);
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
+.novel-forge-trace-state.state-error,
+.novel-forge-trace-error {
+  color: var(--text-error);
+}
+
+.novel-forge-trace-state.state-loaded {
+  color: var(--text-success);
+}
+
+.novel-forge-trace-empty {
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.novel-forge-trace-error,
+.novel-forge-trace-warning {
+  margin-top: 8px;
+  color: var(--text-warning);
+}
+
+.novel-forge-trace-metadata {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.novel-forge-trace-meta-item {
+  min-width: 0;
+  padding: 6px 7px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  background: var(--background-primary);
+}
+
+.novel-forge-trace-meta-label {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-forge-trace-meta-value {
+  overflow: hidden;
+  margin-top: 2px;
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.novel-forge-trace-stage {
+  margin-top: 8px;
+  padding: 8px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  background: var(--background-primary);
+}
+
+.novel-forge-trace-stage.is-empty {
+  opacity: 0.72;
+}
+
+.novel-forge-trace-section-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.novel-forge-trace-section-line span {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: 11px;
+}
+
+.novel-forge-trace-details,
+.novel-forge-trace-prompt-message {
+  margin-top: 8px;
+}
+
+.novel-forge-trace-details > summary,
+.novel-forge-trace-prompt-message > summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: 11px;
+}
+
+.novel-forge-trace-pre {
+  max-height: 360px;
+  overflow: auto;
+  margin: 6px 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .novel-forge-composer {
