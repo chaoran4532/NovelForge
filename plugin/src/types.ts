@@ -149,6 +149,18 @@ export interface AgentChatResponse {
   retrieval_context?: RetrieveContextResponse | null;
 }
 
+export interface AgentRouteResponse {
+  status: "success" | "error" | "partial_success";
+  route: "agent_chat" | "planning_expand" | "planning_reconcile" | "unsupported";
+  planning_mode?: PlanningExpandMode | null;
+  user_prompt: string;
+  confidence?: number | null;
+  reason: string;
+  warnings: string[];
+  trace_id: string;
+  token_usage: TokenUsage;
+}
+
 export type PlanningExpandMode = "chapter_to_scene_list" | "scene_list_to_beats";
 
 export interface PlanningExpandRequest {

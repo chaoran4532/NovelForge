@@ -117,6 +117,46 @@ Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新�
 
 `trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 request、RAG 检索、prompt、模型原始输出、action 解析结果和错误信息。
 
+## `POST /agent/route`
+
+轻量 Request Planner。Agent Chat 在没有匹配 slash 命令时会先调用该接口，让模型判断自然语言是否应进入规划 workflow；slash 命令 `/expand scenes`、`/expand beats`、`/reconcile` 仍由插件确定性直达对应接口。
+
+请求体与 `/agent/chat` 相同，通常使用独立 `request_id`，例如 `原请求-route`。
+
+响应：
+
+```json
+{
+  "status": "success",
+  "route": "planning_expand",
+  "planning_mode": "chapter_to_scene_list",
+  "user_prompt": "拆成三幕场景",
+  "confidence": 0.91,
+  "reason": "用户要求把当前章节目标拆成场景列表。",
+  "warnings": [],
+  "trace_id": "uuid-route",
+  "token_usage": {
+    "prompt_tokens": 500,
+    "completion_tokens": 80,
+    "total_tokens": 580
+  }
+}
+```
+
+`route` 可选：
+
+- `agent_chat`：继续走普通 `/agent/chat`。
+- `planning_expand`：转发到 `/planning/expand`，必须带 `planning_mode`。
+- `planning_reconcile`：转发到 `/planning/reconcile`。
+- `unsupported`：当前最小 workflow 不支持，插件会降级到 `/agent/chat`。
+
+`planning_mode` 可选：
+
+- `chapter_to_scene_list`
+- `scene_list_to_beats`
+
+路由器低置信、非法 JSON 或请求失败时，插件会降级为普通 Agent Chat，不阻断用户请求。开发模式会展示 route trace；如果随后进入 planning workflow，也会展示最终 workflow trace。
+
 ### Action 类型
 
 | 后端 action | 插件工具 | 写入语义 |
@@ -520,15 +560,16 @@ curl -s http://127.0.0.1:8765/search_vector \
 NovelForge: Continue Writing
 ```
 
-当请求 `mode == "continue"` 时，服务端会运行 ContinueWritingGraph：
+当请求 `mode == "continue"` 时，服务端会运行 LangGraph `StateGraph` 版 ContinueWritingGraph：
 
 ```text
 Request Planner
 Retrieve Context
 Planning Constraints
 Writer
-Planning Reviewer
 Patch Builder
+Planning Reviewer
+Response Builder
 Trace Payload
 ```
 
@@ -594,7 +635,7 @@ Planning Reviewer 行为：
 - `warning`：返回 insert patch，`patch.auto_apply=true`，warnings 同时进入 response 和 patch；如果正文偏离规划，可返回 `planning_deviation` proposal suggestion。
 - `fail` 或 reviewer JSON 不可解析：返回 `status=partial_success`，保留 patch 预览，但 `patch.auto_apply=false`；非法 JSON 不生成 proposal suggestion。
 
-Trace 会保存 request、request planner、retrieval request/response、planning constraints、writer prompt/result、deterministic reviewer findings、reviewer prompt/result、planning review、patch、final response；`token_usage.raw` 中区分 `writer` 和 `reviewer`。
+Trace 会保存 `runner.engine=langgraph`、request、request planner、retrieval request/response、planning constraints、writer prompt/result、deterministic reviewer findings、reviewer prompt/result、planning review、patch、final response；`token_usage.raw` 中区分 `writer` 和 `reviewer`。
 
 ## `POST /planning/expand`
 

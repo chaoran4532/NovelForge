@@ -14,6 +14,7 @@ import {
   AgentChatResponse,
   AgentContextFile,
   AgentKnownContextFile,
+  AgentRouteResponse,
   ChatMessage,
   NovelForgeUiMode,
   PlanningExpandMode,
@@ -46,6 +47,10 @@ interface ViewChatMessage extends ChatMessage {
   tracePayload?: TracePayload | null;
   traceLoadState?: TraceLoadState;
   traceError?: string;
+  routeTraceId?: string | null;
+  routeTracePayload?: TracePayload | null;
+  routeTraceLoadState?: TraceLoadState;
+  routeTraceError?: string;
   durationMs?: number;
   isPending?: boolean;
 }
@@ -56,6 +61,7 @@ type NovelForgeStreamChunk =
   | { type: "notice"; content: string; level: "info" | "warning" }
   | { type: "usage"; usage: TokenUsage }
   | { type: "retrieval"; retrievalContext: RetrieveContextResponse | null }
+  | { type: "route_trace"; traceId: string | null }
   | { type: "trace"; traceId: string | null }
   | { type: "done" };
 
@@ -249,8 +255,13 @@ export class NovelForgeChatView extends ItemView {
         this.consumeChunk(assistantMessage, chunk);
       }
       assistantMessage.durationMs = Date.now() - startedAt;
-      if (this.plugin.settings.uiMode === "developer" && assistantMessage.traceId) {
-        await this.loadTraceForMessage(assistantMessage);
+      if (this.plugin.settings.uiMode === "developer") {
+        if (assistantMessage.routeTraceId) {
+          await this.loadRouteTraceForMessage(assistantMessage);
+        }
+        if (assistantMessage.traceId) {
+          await this.loadTraceForMessage(assistantMessage);
+        }
       }
     } catch (error) {
       assistantMessage.content = `请求失败：${error instanceof Error ? error.message : String(error)}`;
@@ -323,6 +334,16 @@ export class NovelForgeChatView extends ItemView {
     for (const message of messagesWithTrace) {
       await this.loadTraceForMessage(message);
     }
+    const messagesWithRouteTrace = this.messages.filter(
+      (message) =>
+        message.role === "assistant" &&
+        message.routeTraceId &&
+        !message.routeTracePayload &&
+        message.routeTraceLoadState !== "loading"
+    );
+    for (const message of messagesWithRouteTrace) {
+      await this.loadRouteTraceForMessage(message);
+    }
   }
 
   private async loadTraceForMessage(message: ViewChatMessage) {
@@ -340,6 +361,21 @@ export class NovelForgeChatView extends ItemView {
     this.renderMessages();
   }
 
+  private async loadRouteTraceForMessage(message: ViewChatMessage) {
+    message.routeTraceLoadState = "loading";
+    message.routeTraceError = undefined;
+    this.renderMessages();
+    try {
+      message.routeTracePayload = await new NovelForgeApi(this.plugin.settings).getTrace(message.routeTraceId ?? "");
+      message.routeTraceLoadState = "loaded";
+    } catch (error) {
+      message.routeTracePayload = null;
+      message.routeTraceLoadState = "error";
+      message.routeTraceError = error instanceof Error ? error.message : String(error);
+    }
+    this.renderMessages();
+  }
+
   private async *queryNovelForge(request: Record<string, any>): AsyncGenerator<NovelForgeStreamChunk> {
     const api = new NovelForgeApi(this.plugin.settings);
     const slashCommand = parsePlanningSlashCommand(lastRequestUserMessage(request));
@@ -351,6 +387,53 @@ export class NovelForgeChatView extends ItemView {
         return;
       }
       const planningResponse = await this.queryPlanningWorkflow(api, request, slashCommand);
+      if (planningResponse.assistant_message) {
+        yield { type: "text", content: planningResponse.assistant_message };
+      }
+      if (planningResponse.warnings.length > 0) {
+        yield { type: "notice", level: "warning", content: planningResponse.warnings.join("; ") };
+      }
+      if (planningResponse.proposal_suggestions.length > 0) {
+        yield {
+          type: "notice",
+          level: "info",
+          content: planningResponse.proposal_suggestions.map((item) => item.summary).join("; "),
+        };
+      }
+      if (planningResponse.actions.length > 0) {
+        yield { type: "tool_calls", toolCalls: planningResponse.actions.map(actionToToolCall) };
+      }
+      yield { type: "retrieval", retrievalContext: planningResponse.retrieval_context ?? null };
+      yield { type: "usage", usage: planningResponse.token_usage };
+      yield { type: "trace", traceId: planningResponse.trace_id };
+      yield { type: "done" };
+      return;
+    }
+
+    let routedPlanningCommand: PlanningSlashCommand | null = null;
+    try {
+      const routeRequest = { ...request, request_id: `${request.request_id}-route` };
+      const routeResponse = await api.postJson("/agent/route", routeRequest) as AgentRouteResponse;
+      yield { type: "route_trace", traceId: routeResponse.trace_id };
+      if (routeResponse.warnings.length > 0) {
+        yield { type: "notice", level: "warning", content: routeResponse.warnings.join("; ") };
+      }
+      routedPlanningCommand = planningCommandFromRoute(routeResponse);
+    } catch (error) {
+      yield {
+        type: "notice",
+        level: "warning",
+        content: `Route planner unavailable; falling back to Agent Chat. ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (routedPlanningCommand) {
+      if (!request.current_file || !request.active_file_content || !request.active_file_hash) {
+        yield { type: "notice", level: "warning", content: "Planning workflow needs an active Markdown file." };
+        yield { type: "text", content: "请先打开一个 Markdown 文件，再运行规划请求。" };
+        yield { type: "done" };
+        return;
+      }
+      const planningResponse = await this.queryPlanningWorkflow(api, request, routedPlanningCommand);
       if (planningResponse.assistant_message) {
         yield { type: "text", content: planningResponse.assistant_message };
       }
@@ -413,6 +496,8 @@ export class NovelForgeChatView extends ItemView {
       message.tokenUsage = chunk.usage;
     } else if (chunk.type === "retrieval") {
       message.retrievalContext = chunk.retrievalContext;
+    } else if (chunk.type === "route_trace") {
+      message.routeTraceId = chunk.traceId;
     } else if (chunk.type === "trace") {
       message.traceId = chunk.traceId;
     }
@@ -728,46 +813,71 @@ export class NovelForgeChatView extends ItemView {
     if (message.traceId || message.tokenUsage || message.durationMs !== undefined) {
       this.renderAssistantFooter(containerEl, message);
     }
+    if (message.routeTraceId || message.routeTraceLoadState || message.routeTracePayload || message.routeTraceError) {
+      this.renderTraceViewer(containerEl, message, {
+        title: "Route Trace",
+        traceId: message.routeTraceId ?? null,
+        loadState: message.routeTraceLoadState,
+        payload: message.routeTracePayload,
+        error: message.routeTraceError,
+      });
+    }
     if (message.traceId || message.traceLoadState || message.tracePayload || message.traceError) {
-      this.renderTraceViewer(containerEl, message);
+      this.renderTraceViewer(containerEl, message, {
+        title: "Workflow Trace",
+        traceId: message.traceId ?? null,
+        loadState: message.traceLoadState,
+        payload: message.tracePayload,
+        error: message.traceError,
+      });
     }
   }
 
-  private renderTraceViewer(containerEl: HTMLElement, message: ViewChatMessage) {
+  private renderTraceViewer(
+    containerEl: HTMLElement,
+    message: ViewChatMessage,
+    options: {
+      title: string;
+      traceId: string | null;
+      loadState?: TraceLoadState;
+      payload?: TracePayload | null;
+      error?: string;
+    }
+  ) {
     const viewerEl = containerEl.createEl("details", { cls: "novel-forge-trace-viewer", attr: { open: "" } });
     const summaryEl = viewerEl.createEl("summary", { cls: "novel-forge-trace-summary" });
     const iconEl = summaryEl.createSpan({ cls: "novel-forge-trace-icon" });
     setIcon(iconEl, "bug");
     summaryEl.createSpan({
-      text: message.traceId ? `开发 Trace ${message.traceId}` : "开发 Trace",
+      text: options.traceId ? `${options.title} ${options.traceId}` : options.title,
       cls: "novel-forge-trace-title",
     });
     summaryEl.createSpan({
-      text: message.traceLoadState ?? "idle",
-      cls: `novel-forge-trace-state state-${message.traceLoadState ?? "idle"}`,
+      text: options.loadState ?? "idle",
+      cls: `novel-forge-trace-state state-${options.loadState ?? "idle"}`,
     });
 
-    if (!message.traceId) {
+    if (!options.traceId) {
       viewerEl.createDiv({ text: "No trace id was returned for this message.", cls: "novel-forge-trace-empty" });
       return;
     }
-    if (message.traceLoadState === "loading") {
+    if (options.loadState === "loading") {
       viewerEl.createDiv({ text: "Loading trace...", cls: "novel-forge-trace-empty" });
       return;
     }
-    if (message.traceLoadState === "error") {
+    if (options.loadState === "error") {
       viewerEl.createDiv({
-        text: `Trace load failed: ${message.traceError ?? "unknown error"}`,
+        text: `Trace load failed: ${options.error ?? "unknown error"}`,
         cls: "novel-forge-trace-error",
       });
       return;
     }
-    if (!message.tracePayload) {
+    if (!options.payload) {
       viewerEl.createDiv({ text: "Trace has not been loaded yet.", cls: "novel-forge-trace-empty" });
       return;
     }
 
-    const trace = message.tracePayload;
+    const trace = options.payload;
     const request = getRecord(trace, "request");
     const retrievalContext = getRecord(trace, "retrieval_context") ?? getRecord(getRecord(trace, "retrieval"), "response");
     const providerResult = getRecord(trace, "provider_result");
@@ -1234,6 +1344,23 @@ function parsePlanningSlashCommand(text: string): PlanningSlashCommand | null {
     return {
       endpoint: "/planning/reconcile",
       userPrompt: reconcileMatch[1]?.trim() ?? "",
+    };
+  }
+  return null;
+}
+
+function planningCommandFromRoute(response: AgentRouteResponse): PlanningSlashCommand | null {
+  if (response.route === "planning_expand" && response.planning_mode) {
+    return {
+      endpoint: "/planning/expand",
+      mode: response.planning_mode,
+      userPrompt: response.user_prompt ?? "",
+    };
+  }
+  if (response.route === "planning_reconcile") {
+    return {
+      endpoint: "/planning/reconcile",
+      userPrompt: response.user_prompt ?? "",
     };
   }
   return null;

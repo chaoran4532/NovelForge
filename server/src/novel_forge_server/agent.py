@@ -7,6 +7,7 @@ from .schemas import (
     AgentChatRequest,
     AgentChatResponse,
     AgentFileAction,
+    AgentRouteResponse,
     ProposalSuggestion,
     RetrieveContextResponse,
 )
@@ -66,6 +67,31 @@ ALLOWED_AGENT_PROPOSAL_TYPES = {
     "new_relation",
 }
 
+AGENT_ROUTE_SYSTEM_PROMPT = """你是 NovelForge 的轻量 Request Planner。
+你只负责判断用户自然语言应走哪个受控 workflow，不生成正文、不生成文件 actions、不生成 proposal。
+保守原则：只有用户明确要求规划拆解或正文反向对齐规划时，才选择 planning workflow；普通写作、问答、润色、整理设定、自由文件操作都选 agent_chat。
+只输出 JSON 对象，不要输出 Markdown 代码块。
+
+JSON schema:
+{
+  "route": "agent_chat | planning_expand | planning_reconcile | unsupported",
+  "planning_mode": "chapter_to_scene_list | scene_list_to_beats | null",
+  "user_prompt": "转发给目标 workflow 的补充要求；没有则为空字符串",
+  "confidence": 0.0,
+  "reason": "一句中文理由",
+  "warnings": []
+}
+
+路由规则：
+- 用户要求拆场景、生成场景列表、把章节目标细化成场景，且当前文件像 chapter_goal，选择 planning_expand + chapter_to_scene_list。
+- 用户要求拆 beat、生成节拍、把场景列表细化成 beat，且当前文件像 scene_list，选择 planning_expand + scene_list_to_beats。
+- 用户要求对齐规划、反向更新规划、检查正文是否偏离规划、同步正文变化到规划，且当前文件像正文 draft_chunk，选择 planning_reconcile。
+- 用户明确要求不能由当前最小 workflow 支持的复杂规划图，选择 unsupported。
+- 其他情况选择 agent_chat。
+"""
+
+LOW_ROUTE_CONFIDENCE = 0.55
+
 
 def build_agent_messages(
     request: AgentChatRequest,
@@ -104,6 +130,36 @@ RAG 检索上下文：
 请根据最后一条 user 消息回复，并在需要改文件时返回 actions。"""
     return [
         {"role": "system", "content": AGENT_SYSTEM_PROMPT},
+        {"role": "user", "content": content},
+    ]
+
+
+def build_agent_route_messages(request: AgentChatRequest) -> list[dict[str, str]]:
+    visible_files = "\n".join(f"- {path}" for path in request.vault_files[:200]) or "(未提供)"
+    latest_user = last_user_message(request)
+    current_excerpt = (request.active_file_content or "")[:2600]
+    content = f"""最后一条用户消息：
+{latest_user or "(无)"}
+
+当前文件：{request.current_file or "(无)"}
+
+当前文件摘录：
+--- current file excerpt
+{current_excerpt or "(未提供)"}
+--- end current file excerpt
+
+当前选区：
+{request.selection or "(无)"}
+
+光标附近正文：
+{request.nearby_text or "(未提供)"}
+
+当前 vault 文件列表：
+{visible_files}
+
+请只判断应走哪个 route。"""
+    return [
+        {"role": "system", "content": AGENT_ROUTE_SYSTEM_PROMPT},
         {"role": "user", "content": content},
     ]
 
@@ -178,6 +234,68 @@ def parse_agent_response(
         trace_id=trace_id,
         token_usage=_token_usage_from_dict(token_usage),
     )
+
+
+def parse_agent_route_response(
+    raw_text: str,
+    *,
+    token_usage: dict,
+    trace_id: str,
+) -> AgentRouteResponse:
+    payload = _load_json_object(raw_text)
+    if payload is None:
+        return AgentRouteResponse(
+            status="partial_success",
+            route="agent_chat",
+            planning_mode=None,
+            user_prompt="",
+            confidence=None,
+            reason="Route planner returned invalid JSON; falling back to Agent Chat.",
+            warnings=["Agent route response was not valid JSON; falling back to Agent Chat."],
+            trace_id=trace_id,
+            token_usage=_token_usage_from_dict(token_usage),
+        )
+
+    warnings = [str(warning) for warning in payload.get("warnings") or [] if warning]
+    route = payload.get("route")
+    if route not in {"agent_chat", "planning_expand", "planning_reconcile", "unsupported"}:
+        warnings.append(f"Unsupported route from planner: {route}")
+        route = "agent_chat"
+    planning_mode = payload.get("planning_mode")
+    if planning_mode not in {"chapter_to_scene_list", "scene_list_to_beats"}:
+        planning_mode = None
+    if route == "planning_expand" and planning_mode is None:
+        warnings.append("Planning expand route did not include a supported planning_mode; falling back to Agent Chat.")
+        route = "agent_chat"
+
+    confidence = payload.get("confidence")
+    if not isinstance(confidence, int | float):
+        confidence = None
+    if confidence is not None:
+        confidence = max(0.0, min(1.0, float(confidence)))
+    if confidence is not None and confidence < LOW_ROUTE_CONFIDENCE and route != "agent_chat":
+        warnings.append("Route planner confidence was low; falling back to Agent Chat.")
+        route = "agent_chat"
+        planning_mode = None
+
+    return AgentRouteResponse(
+        status="success" if not warnings else "partial_success",
+        route=route,
+        planning_mode=planning_mode,
+        user_prompt=str(payload.get("user_prompt") or ""),
+        confidence=confidence,
+        reason=str(payload.get("reason") or ""),
+        warnings=warnings,
+        trace_id=trace_id,
+        token_usage=_token_usage_from_dict(token_usage),
+    )
+
+
+def last_user_message(request: AgentChatRequest) -> str:
+    for message in reversed(request.messages):
+        if message.role == "user":
+            return message.content
+    return ""
 
 
 def parse_agent_proposal_suggestions(raw_items, warnings: list[str]) -> list[ProposalSuggestion]:

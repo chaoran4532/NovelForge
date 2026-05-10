@@ -20,8 +20,8 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 
 已完成的主链路：
 
-- `/generate mode=continue` 接入本地确定性 ContinueWritingGraph。
-- ContinueWritingGraph 执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
+- `/generate mode=continue` 接入 LangGraph 版 ContinueWritingGraph。
+- ContinueWritingGraph 使用 LangGraph `StateGraph` 执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
 - Writer prompt 已注入 Hybrid RAG packed context、planning constraints、planning assets、top hits、当前文件、光标附近正文和用户 prompt。
 - Planning Reviewer 已包含确定性检查和同模型轻量 JSON reviewer，并明确检查 chapter_goal、scene_list / scene 和 scene_beat 偏离。
 - `pass` / `warning` 返回可自动应用的 insert patch；`fail` 或 reviewer JSON 不可解析时返回 `partial_success`，并设置 `patch.auto_apply=false`。
@@ -29,13 +29,15 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - 正文偏离规划时，`/generate continue` 可返回并持久化 `planning_deviation` proposal suggestion；后端仍不写 vault。
 - `/planning/expand` 已支持章节目标拆场景列表、场景列表拆 scene beat，返回待授权 actions。
 - `/planning/reconcile` 已支持正文与规划对比，返回规划文件 action 或 `planning_deviation` suggestion。
+- `/agent/route` 已支持轻量 Request Planner：没有 slash 命令时，可用大模型把自然语言路由到 Agent Chat、planning expand 或 planning reconcile。
 - `proposal_suggestions` 已持久化到 SQLite `proposals` 表，并回填 `proposal_id`。
 - `/proposals/list`、`/proposals/accept`、`/proposals/reject` 已支持 pending proposal 列表、接纳和拒绝。
 - Agent Chat 可解析并持久化 `new_entity`、`new_alias`、`new_fact`、`new_relation`、`planning_asset_update`、`planning_deviation` suggestions。
 - Agent Chat 和 `/generate continue` 已消费 Hybrid RAG。
 - Agent Chat 已支持 `/expand scenes`、`/expand beats`、`/reconcile` slash 命令触发规划 workflow，并复用现有工具卡片授权流程。
+- Agent Chat 已保留 slash 命令优先级，同时支持“把章节目标拆成场景”“把场景列表拆成 beat”“根据正文反向同步规划”等自然语言触发。
 - 插件端已新增 `NovelForge Proposals` 面板，用于刷新 pending proposals、授权 accept actions、接受或拒绝。
-- Agent Chat 前端已支持用户模式 / 开发模式切换；开发模式会在 `/agent/chat` 完成后读取 `/trace/get`，可视化展示 request、retrieval、prompt、provider result、response 和原始 trace JSON。
+- Agent Chat 前端已支持用户模式 / 开发模式切换；开发模式会读取 `/trace/get`，可视化展示 route trace、workflow trace、request、retrieval、prompt、provider result、response 和原始 trace JSON。
 
 下一阶段优先做步骤 12：
 
@@ -56,7 +58,7 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - Planning assets 来自 Markdown 规划文件，`planning_assets` / `planning_edges` 是可重建索引。
 - 缺少章节目标、场景或 beat 时，当前系统不阻断续写，只返回 warnings 并写入 trace。
 - `/rewrite` 仍保留旧流程；`/generate mode=continue` 才走 ContinueWritingGraph。
-- 当前 ContinueWritingGraph 是本地确定性 orchestrator，不依赖 LangGraph。
+- 当前 ContinueWritingGraph 已由 LangGraph `StateGraph` 执行；`/rewrite`、Agent Chat 和 planning workflow 仍保留原有本地编排。
 
 ## 关键代码入口
 
@@ -73,7 +75,7 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 后端：
 
 - `server/src/novel_forge_server/main.py`：FastAPI 路由和主要 API 接入点。
-- `server/src/novel_forge_server/continue_writing.py`：ContinueWritingGraph、本地编排、Planning Reviewer 和 trace payload。
+- `server/src/novel_forge_server/continue_writing.py`：LangGraph 版 ContinueWritingGraph、Planning Reviewer 和 trace payload。
 - `server/src/novel_forge_server/agent.py`：Agent Chat 请求处理与 JSON action 解析。
 - `server/src/novel_forge_server/prompts.py`：生成和 Agent Chat prompt。
 - `server/src/novel_forge_server/patches.py`：单操作 patch 生成。
@@ -95,9 +97,10 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - Trace 查询已跑通：`/trace/get`。
 - 插件端 dirty 队列、同步入口、数据库按钮、用户模式 RAG debug panel 和开发模式 trace viewer 已存在。
 - Agent Chat 的文件哈希仍保留在请求协议和 action 写入校验中，但不会注入给模型看的 Agent prompt。
-- ContinueWritingGraph 已提取 `planning_constraints`，让 chapter_goal、scene_list 和 scene_beat 直接约束 Writer / Reviewer。
+- ContinueWritingGraph 已迁移到 LangGraph `StateGraph`，并提取 `planning_constraints`，让 chapter_goal、scene_list 和 scene_beat 直接约束 Writer / Reviewer。
 - `/generate continue` 已有 `proposal_suggestions` 入口，用于记录正文偏离规划的 `planning_deviation` 建议并持久化为 pending proposal。
 - 规划 workflow 已跑通：`/planning/expand`、`/planning/reconcile` 和 Agent Chat slash 命令。
+- 自然语言规划路由已跑通：`/agent/route` 可在没有 slash 命令时选择 planning workflow，并在失败时降级到普通 Agent Chat。
 - Proposal 最小闭环已跑通：自动入库、列表、接纳、拒绝和插件 Proposal 面板。
 
 ## 当前限制
@@ -109,7 +112,7 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - Proposal 机制已是最小闭环，但编辑后接受、合并到已有实体和复杂冲突合并 UI 尚未实现。
 - Auto Linker、facts 时间线和完整 Consistency Reviewer 尚未实现。
 - `/agent/chat` 仍是一次性 HTTP JSON 响应，不是真流式。
-- 开发模式第一版不是实时流式，只展示请求完成后已经保存的 trace。
+- 开发模式第一版不是实时流式，只展示请求完成后已经保存的 route / workflow trace。
 - Agent JSON 仍依赖模型遵守协议。
 - Agent Chat 的 diff 是轻量预览，不是完整三路 merge。
 

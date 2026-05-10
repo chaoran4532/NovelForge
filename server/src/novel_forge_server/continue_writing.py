@@ -1,6 +1,8 @@
 import json
 import re
-from typing import Any
+from typing import Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
 
 from .patches import build_patch
 from .prompts import build_continue_prompt, format_planning_constraints
@@ -17,6 +19,30 @@ from .schemas import (
     TokenUsage,
 )
 from .trace_store import TraceStore
+
+
+class ContinueWritingState(TypedDict, total=False):
+    request: GenerationRequest
+    provider: GenerationProvider
+    retriever: HybridRetriever
+    model: str
+    max_output_tokens: int
+    trace_store: TraceStore
+    request_plan: dict[str, Any]
+    retrieval_request: RetrieveContextRequest
+    retrieval_context: RetrieveContextResponse
+    planning_constraints: list[dict[str, Any]]
+    writer_prompt: list[dict[str, str]]
+    writer_result: ProviderResult
+    patch: Patch
+    deterministic_findings: list[dict[str, Any]]
+    reviewer_prompt: list[dict[str, str]]
+    reviewer_result: ProviderResult
+    planning_review: PlanningReviewResult
+    response_patch: Patch
+    token_usage: TokenUsage
+    response: GenerationResponse
+    error: Exception
 
 
 EXPLANATORY_PREFIXES = (
@@ -39,13 +65,283 @@ async def run_continue_writing_graph(
     max_output_tokens: int,
     trace_store: TraceStore,
 ) -> GenerationResponse:
-    request_plan = build_request_plan(request)
-    retrieval_request = build_retrieval_request(request, request_plan)
-    retrieval_context = await retriever.retrieve(retrieval_request)
-    planning_constraints = build_planning_constraints(retrieval_context)
-    writer_prompt = build_continue_prompt(request, retrieval_context, request_plan, planning_constraints)
-    trace_payload: dict[str, Any] = {
-        "request": request.model_dump(),
+    graph = build_continue_writing_state_graph()
+    final_state = await graph.ainvoke(
+        {
+            "request": request,
+            "provider": provider,
+            "retriever": retriever,
+            "model": model,
+            "max_output_tokens": max_output_tokens,
+            "trace_store": trace_store,
+        }
+    )
+    return final_state["response"]
+
+
+def build_continue_writing_state_graph():
+    builder = StateGraph(ContinueWritingState)
+    builder.add_node("request_planner", request_planner_node)
+    builder.add_node("retrieve_context", retrieve_context_node)
+    builder.add_node("planning_constraints", planning_constraints_node)
+    builder.add_node("writer", writer_node)
+    builder.add_node("patch_builder", patch_builder_node)
+    builder.add_node("planning_reviewer", planning_reviewer_node)
+    builder.add_node("response_builder", response_builder_node)
+    builder.add_node("save_trace", save_trace_node)
+    builder.add_node("error_response", error_response_node)
+
+    builder.add_edge(START, "request_planner")
+    builder.add_edge("request_planner", "retrieve_context")
+    builder.add_conditional_edges(
+        "retrieve_context",
+        route_after_retrieve_context,
+        {
+            "error_response": "error_response",
+            "planning_constraints": "planning_constraints",
+        },
+    )
+    builder.add_conditional_edges(
+        "planning_constraints",
+        route_after_planning_constraints,
+        {
+            "error_response": "error_response",
+            "writer": "writer",
+        },
+    )
+    builder.add_conditional_edges(
+        "writer",
+        route_after_writer,
+        {
+            "error_response": "error_response",
+            "patch_builder": "patch_builder",
+        },
+    )
+    builder.add_conditional_edges(
+        "patch_builder",
+        route_after_patch_builder,
+        {
+            "error_response": "error_response",
+            "planning_reviewer": "planning_reviewer",
+        },
+    )
+    builder.add_conditional_edges(
+        "planning_reviewer",
+        route_after_reviewer,
+        {
+            "error_response": "error_response",
+            "response_builder": "response_builder",
+        },
+    )
+    builder.add_conditional_edges(
+        "response_builder",
+        route_after_response_builder,
+        {
+            "error_response": "error_response",
+            "save_trace": "save_trace",
+        },
+    )
+    builder.add_edge("save_trace", END)
+    builder.add_edge("error_response", END)
+    return builder.compile(name="ContinueWritingGraph")
+
+
+def request_planner_node(state: ContinueWritingState) -> dict[str, Any]:
+    request_plan = build_request_plan(state["request"])
+    return {"request_plan": request_plan}
+
+
+async def retrieve_context_node(state: ContinueWritingState) -> dict[str, Any]:
+    retrieval_request = build_retrieval_request(state["request"], state["request_plan"])
+    try:
+        retrieval_context = await state["retriever"].retrieve(retrieval_request)
+    except Exception as exc:
+        return {
+            "retrieval_request": retrieval_request,
+            "error": exc,
+        }
+    return {
+        "retrieval_request": retrieval_request,
+        "retrieval_context": retrieval_context,
+    }
+
+
+def planning_constraints_node(state: ContinueWritingState) -> dict[str, Any]:
+    try:
+        planning_constraints = build_planning_constraints(state["retrieval_context"])
+        writer_prompt = build_continue_prompt(
+            state["request"],
+            state["retrieval_context"],
+            state["request_plan"],
+            planning_constraints,
+        )
+    except Exception as exc:
+        return {"error": exc}
+    return {
+        "planning_constraints": planning_constraints,
+        "writer_prompt": writer_prompt,
+    }
+
+
+async def writer_node(state: ContinueWritingState) -> dict[str, Any]:
+    try:
+        writer_result = await state["provider"].generate(
+            state["writer_prompt"],
+            model=state["model"],
+            max_output_tokens=state["max_output_tokens"],
+        )
+    except Exception as exc:
+        return {"error": exc}
+    return {"writer_result": writer_result}
+
+
+def patch_builder_node(state: ContinueWritingState) -> dict[str, Any]:
+    try:
+        patch = build_patch(state["request"], state["writer_result"].text)
+        deterministic_findings = deterministic_review(
+            state["request"],
+            state["writer_result"].text,
+            state["retrieval_context"],
+            patch,
+        )
+        reviewer_prompt = build_planning_reviewer_prompt(
+            state["request"],
+            state["retrieval_context"],
+            state["planning_constraints"],
+            state["writer_result"].text,
+            patch,
+            deterministic_findings,
+        )
+    except Exception as exc:
+        return {"error": exc}
+    return {
+        "patch": patch,
+        "deterministic_findings": deterministic_findings,
+        "reviewer_prompt": reviewer_prompt,
+    }
+
+
+async def planning_reviewer_node(state: ContinueWritingState) -> dict[str, Any]:
+    try:
+        reviewer_result = await state["provider"].generate(
+            state["reviewer_prompt"],
+            model=state["model"],
+            max_output_tokens=800,
+        )
+    except Exception as exc:
+        return {"error": exc}
+    return {"reviewer_result": reviewer_result}
+
+
+def response_builder_node(state: ContinueWritingState) -> dict[str, Any]:
+    try:
+        planning_review = parse_planning_review(
+            state["reviewer_result"].text,
+            state["deterministic_findings"],
+            state["retrieval_context"],
+        )
+        response_patch = patch_for_review(state["patch"], planning_review)
+        token_usage = combine_token_usage(
+            state["writer_result"].token_usage,
+            state["reviewer_result"].token_usage,
+        )
+        response = build_success_response(
+            state["request"],
+            state["writer_result"].text,
+            response_patch,
+            state["retrieval_context"],
+            planning_review,
+            token_usage,
+        )
+    except Exception as exc:
+        return {"error": exc}
+    return {
+        "planning_review": planning_review,
+        "response_patch": response_patch,
+        "token_usage": token_usage,
+        "response": response,
+    }
+
+
+def save_trace_node(state: ContinueWritingState) -> dict[str, Any]:
+    response = state["response"]
+    state["trace_store"].save(build_success_trace_payload(state), trace_id=state["request"].request_id)
+    return {"response": response}
+
+
+def error_response_node(state: ContinueWritingState) -> dict[str, Any]:
+    request = state["request"]
+    error = state.get("error") or RuntimeError("ContinueWritingGraph failed.")
+    retrieval_context = state.get("retrieval_context")
+    response = GenerationResponse(
+        status="error",
+        edit_kind=None,
+        summary="ContinueWritingGraph failed; no edits were applied.",
+        generated_text="",
+        patch=None,
+        warnings=[str(error), *(retrieval_context.warnings if retrieval_context else [])],
+        trace_id=request.request_id,
+        retrieval_context=retrieval_context,
+    )
+    state["trace_store"].save(
+        {
+            **build_trace_payload(state),
+            "error": {
+                "type": error.__class__.__name__,
+                "message": str(error),
+            },
+            "final_response": response.model_dump(),
+        },
+        trace_id=request.request_id,
+    )
+    return {"response": response}
+
+
+def route_after_retrieve_context(state: ContinueWritingState) -> str:
+    if state.get("error"):
+        return "error_response"
+    return "planning_constraints"
+
+
+def route_after_planning_constraints(state: ContinueWritingState) -> str:
+    if state.get("error"):
+        return "error_response"
+    return "writer"
+
+
+def route_after_writer(state: ContinueWritingState) -> str:
+    if state.get("error"):
+        return "error_response"
+    return "patch_builder"
+
+
+def route_after_patch_builder(state: ContinueWritingState) -> str:
+    if state.get("error"):
+        return "error_response"
+    return "planning_reviewer"
+
+
+def route_after_reviewer(state: ContinueWritingState) -> str:
+    if state.get("error"):
+        return "error_response"
+    return "response_builder"
+
+
+def route_after_response_builder(state: ContinueWritingState) -> str:
+    if state.get("error"):
+        return "error_response"
+    return "save_trace"
+
+
+def build_trace_payload(state: ContinueWritingState) -> dict[str, Any]:
+    retrieval_request = state.get("retrieval_request")
+    retrieval_context = state.get("retrieval_context")
+    return {
+        "request": state["request"].model_dump(),
+        "runner": {
+            "engine": "langgraph",
+            "graph": "ContinueWritingGraph",
+        },
         "stages": [
             "Request Planner",
             "Retrieve Context",
@@ -55,99 +351,43 @@ async def run_continue_writing_graph(
             "Patch Builder",
             "Trace Payload",
         ],
-        "request_planner": request_plan,
+        "request_planner": state.get("request_plan"),
         "retrieval": {
-            "request": retrieval_request.model_dump(),
-            "response": retrieval_context.model_dump(),
+            "request": retrieval_request.model_dump() if retrieval_request else None,
+            "response": retrieval_context.model_dump() if retrieval_context else None,
         },
-        "planning_constraints": planning_constraints,
+        "planning_constraints": state.get("planning_constraints", []),
         "writer": {
-            "prompt": writer_prompt,
-            "model": model,
+            "prompt": state.get("writer_prompt", []),
+            "model": state["model"],
         },
     }
 
-    try:
-        writer_result = await provider.generate(
-            writer_prompt,
-            model=model,
-            max_output_tokens=max_output_tokens,
-        )
-        patch = build_patch(request, writer_result.text)
-        deterministic_findings = deterministic_review(request, writer_result.text, retrieval_context, patch)
-        reviewer_prompt = build_planning_reviewer_prompt(
-            request,
-            retrieval_context,
-            planning_constraints,
-            writer_result.text,
-            patch,
-            deterministic_findings,
-        )
-        reviewer_result = await provider.generate(
-            reviewer_prompt,
-            model=model,
-            max_output_tokens=800,
-        )
-        planning_review = parse_planning_review(reviewer_result.text, deterministic_findings, retrieval_context)
-        response_patch = patch_for_review(patch, planning_review)
-        token_usage = combine_token_usage(writer_result.token_usage, reviewer_result.token_usage)
-        response = build_success_response(
-            request,
-            writer_result.text,
-            response_patch,
-            retrieval_context,
-            planning_review,
-            token_usage,
-        )
-        trace_store.save(
-            {
-                **trace_payload,
-                "writer": {
-                    **trace_payload["writer"],
-                    "result": provider_result_payload(writer_result, include_text=True),
-                },
-                "patch_builder": {
-                    "patch": patch.model_dump(),
-                },
-                "planning_reviewer": {
-                    "deterministic_findings": deterministic_findings,
-                    "prompt": reviewer_prompt,
-                    "result": provider_result_payload(reviewer_result, include_text=True),
-                    "planning_review": planning_review.model_dump(),
-                },
-                "token_usage": {
-                    "writer": writer_result.token_usage,
-                    "reviewer": reviewer_result.token_usage,
-                    "combined": token_usage.model_dump(),
-                },
-                "final_response": response.model_dump(),
-            },
-            trace_id=request.request_id,
-        )
-        return response
-    except Exception as exc:
-        response = GenerationResponse(
-            status="error",
-            edit_kind=None,
-            summary="ContinueWritingGraph failed; no edits were applied.",
-            generated_text="",
-            patch=None,
-            warnings=[str(exc), *retrieval_context.warnings],
-            trace_id=request.request_id,
-            retrieval_context=retrieval_context,
-        )
-        trace_store.save(
-            {
-                **trace_payload,
-                "error": {
-                    "type": exc.__class__.__name__,
-                    "message": str(exc),
-                },
-                "final_response": response.model_dump(),
-            },
-            trace_id=request.request_id,
-        )
-        return response
+
+def build_success_trace_payload(state: ContinueWritingState) -> dict[str, Any]:
+    trace_payload = build_trace_payload(state)
+    return {
+        **trace_payload,
+        "writer": {
+            **trace_payload["writer"],
+            "result": provider_result_payload(state["writer_result"], include_text=True),
+        },
+        "patch_builder": {
+            "patch": state["patch"].model_dump(),
+        },
+        "planning_reviewer": {
+            "deterministic_findings": state["deterministic_findings"],
+            "prompt": state["reviewer_prompt"],
+            "result": provider_result_payload(state["reviewer_result"], include_text=True),
+            "planning_review": state["planning_review"].model_dump(),
+        },
+        "token_usage": {
+            "writer": state["writer_result"].token_usage,
+            "reviewer": state["reviewer_result"].token_usage,
+            "combined": state["token_usage"].model_dump(),
+        },
+        "final_response": state["response"].model_dump(),
+    }
 
 
 def build_request_plan(request: GenerationRequest) -> dict[str, Any]:

@@ -10,6 +10,7 @@ PatchOperationType = Literal["insert_text", "replace_range", "replace_unique_tex
 ResponseStatus = Literal["success", "error", "partial_success"]
 PlanningReviewStatus = Literal["pass", "warning", "fail"]
 ChatRole = Literal["user", "assistant"]
+AgentRoute = Literal["agent_chat", "planning_expand", "planning_reconcile", "unsupported"]
 AgentActionType = Literal["modify_file", "create_file", "create_folder", "delete_file"]
 ActionRisk = Literal["low", "medium", "high"]
 SyncFileEvent = Literal["upsert", "delete"]
@@ -179,6 +180,18 @@ class AgentChatResponse(BaseModel):
     trace_id: str
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
     retrieval_context: "RetrieveContextResponse | None" = None
+
+
+class AgentRouteResponse(BaseModel):
+    status: ResponseStatus
+    route: AgentRoute = "agent_chat"
+    planning_mode: PlanningExpandMode | None = None
+    user_prompt: str = ""
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    reason: str = ""
+    warnings: list[str] = Field(default_factory=list)
+    trace_id: str
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 
 class PlanningExpandRequest(BaseModel):

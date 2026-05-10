@@ -25,10 +25,11 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - `/search_fts`：按关键词执行 SQLite FTS5/BM25 检索，返回 chunk、路径、行号、snippet、score 和 matched entities。
 - `/search_vector`：按语义执行 ChromaDB 向量检索，返回 chunk、路径、行号、distance、score、metadata 和 matched entities。
 - `/retrieve/context`：Hybrid RAG 调试接口，组合 Planning Asset、graph、FTS5/BM25 和 ChromaDB 向量召回，返回 packed context、hits、sections、planning assets 和 warnings。
+- `/agent/route`：轻量 Request Planner，在没有 slash 命令时用大模型判断自然语言是否应进入规划 workflow。
 - `/agent/chat`：每轮自动注入 Hybrid RAG packed context，并在 trace 中保存 retrieval context 和 prompt。
 - `/planning/expand`：LLM 驱动的规划扩展 workflow，支持 `chapter_to_scene_list` 和 `scene_list_to_beats`，返回待授权 `AgentFileAction`。
 - `/planning/reconcile`：LLM 驱动的规划 reconcile workflow，对比正文与上游规划，返回规划文件 action 或 `planning_deviation` suggestion。
-- `/generate mode=continue`：已接入 ContinueWritingGraph，执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
+- `/generate mode=continue`：已接入 LangGraph 版 ContinueWritingGraph，执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
 - Planning Constraints：从 Hybrid RAG 的 planning assets 和 top hits 中提取章节目标、场景列表、scene beat 等结构化约束，并单独注入 Writer / Planning Reviewer prompt。
 - Planning Reviewer：确定性检查 + 同模型轻量 JSON reviewer；`warning` 保持 `patch.auto_apply=true`，`fail` 或非法 JSON 返回 `partial_success` 且 `patch.auto_apply=false`。
 - `proposal_suggestions`：已可持久化到 SQLite `proposals` 表，支持 `planning_deviation`、`planning_asset_update`、`new_entity`、`new_alias`、`new_fact`、`new_relation`。
@@ -37,6 +38,7 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - 插件命令：`NovelForge: Sync SQLite Index`。
 - Chat 面板工具栏入口：数据库按钮。
 - Agent Chat slash 命令：`/expand scenes`、`/expand beats`、`/reconcile` 复用规划 workflow，并用现有工具卡片授权写入。
+- Agent Chat 自然语言规划路由：保留 slash 命令优先级，同时支持“把当前章节目标拆成场景”“根据正文反向同步规划”等自然语言触发规划 workflow。
 - Proposal 面板：插件新增 `NovelForge Proposals` view，可刷新 pending proposals、授权执行 accept actions、接受或拒绝。
 - 插件 dirty 队列：监听 create/modify/delete/rename 和 metadata cache changed。
 - 项目初始化和 Agent 工具写入成功后，相关 Markdown 文件会进入 dirty 队列。
@@ -45,10 +47,11 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 
 ## 已完成垂直切片
 
-- `plugin/`：Obsidian 插件入口、设置页、状态栏、Agent Chat 视图、用户模式 / 开发模式切换。
+- `plugin/`：Obsidian 插件入口、设置页、状态栏、Agent Chat 视图、用户模式 / 开发模式切换和自然语言规划路由。
 - `server/`：FastAPI 本地服务，使用 OpenAI-compatible provider。
 - `/health`：服务健康检查。
 - `/agent/chat`：Agent Chat 主入口，返回回复、actions、warnings、trace。
+- `/agent/route`：轻量 Request Planner，返回 `agent_chat` / `planning_expand` / `planning_reconcile` / `unsupported`。
 - `/proposals/list`、`/proposals/accept`、`/proposals/reject`：Proposal 管理接口。
 - `/generate`：continue 路径已接入 ContinueWritingGraph，返回 insert patch、retrieval_context、planning_review 和 trace。
 - `/planning/expand`：规划扩展 workflow。
@@ -62,9 +65,10 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - `/retrieve/context`：Hybrid RAG context packing。
 - `NovelForge Proposals`：Obsidian 待确认 proposal 面板。
 - Agent Chat 上下文：当前文件、选区、附近正文、vault 文件列表、显式 `@file` 文件全文。
-- Continue Writing Graph：Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder、Trace Payload。
+- Continue Writing Graph：使用 LangGraph `StateGraph` 编排 Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder、Trace Payload。
 - 写入授权：`Write`、`Edit`、`CreateFolder`、`Delete` 工具卡片。
 - Agent Chat 开发模式：基于 `/trace/get` 展示请求完成后的 request、retrieval context、prompt、provider result、response 和 raw trace JSON。
+- Agent Chat route trace：自然语言触发规划 workflow 时，开发模式同时展示 route trace 和最终 workflow trace。
 - 项目初始化：Markdown 规划骨架和模板。
 - SQLite 基础索引：files、chunks、wikilink entities、mentions、frontmatter planning_assets、wikilink-driven planning_edges、chunks_fts、proposals。
 - ChromaDB 向量索引：chunk documents、OpenAI-compatible embeddings、SQLite metadata 绑定。
@@ -117,11 +121,11 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 
 | 架构目标 | 当前状态 |
 | --- | --- |
-| `/generate continue` 接入 ContinueWritingGraph | 已实现，`/rewrite` 不变 |
+| `/generate continue` 接入 ContinueWritingGraph | 已实现，使用 LangGraph `StateGraph` 执行；`/rewrite` 不变 |
 | Writer prompt 注入 RAG / planning context | 已实现，包含 packed context、planning constraints、planning assets、top hits、当前文件和附近正文 |
 | Planning Reviewer | 已实现，确定性检查 + 同模型 JSON reviewer |
 | `pass` / `warning` / `fail` 行为 | 已实现，fail 或非法 JSON 返回 `partial_success` 且禁用 auto apply |
-| trace 可审计 | 已实现，记录 request、retrieval、writer、reviewer、patch、final response |
+| trace 可审计 | 已实现，记录 LangGraph runner、request、retrieval、writer、reviewer、patch、final response |
 | Obsidian_test 覆盖 | 已实现，测试同步样例库并断言 trace 中包含 planning evidence、Hybrid RAG context 和 reviewer 结果 |
 
 ## 步骤 9 验收对照
@@ -157,6 +161,17 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 | Obsidian proposal 面板 | 已实现最小视图，可刷新 pending、授权执行 accept actions、接受或拒绝 |
 | Obsidian_test 覆盖 | 已实现，Phase 11 样例验证新实体 proposal 来自样例库上下文并生成 accept action |
 
+## 自然语言规划层路由验收对照
+
+| 架构目标 | 当前状态 |
+| --- | --- |
+| Request Planner 最小切片 | 已实现 `/agent/route`，用 LLM 输出受控 route JSON |
+| 保留命令驱动 | 已实现，slash 命令仍优先直达 planning workflow |
+| 自然语言触发规划 | 已实现，可路由到 `chapter_to_scene_list`、`scene_list_to_beats` 和 `planning_reconcile` |
+| 安全降级 | 已实现，低置信、非法 JSON 或 route 请求失败时降级到 `/agent/chat` |
+| trace 可审计 | 已实现，route trace 和最终 workflow trace 可在开发模式查看 |
+| Obsidian_test 覆盖 | 已实现，用 Phase 10 样例上下文验证自然语言 route |
+
 ## 当前限制
 
 - 项目初始化模板是固定内置版本，还不能按题材、篇幅、写法偏好动态生成。
@@ -167,12 +182,12 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - 卷/章/场景/beat 编号当前支持 frontmatter 显式值和路径/标题常见模式兜底。
 - `related_entities` 不作为普通用户需要维护的默认入口。
 - 正文 chunk 与章节目标 / beat 的关联仍需要最低限度 `nf_type: draft_chunk`；完全普通正文的自动定位留到后续 Agent/RAG 阶段。
-- 暂无 GraphRAG。
+- 暂无完整 GraphRAG。
 - `/agent/chat` 仍是一次性 HTTP JSON 响应，不是真流式。
-- Agent Chat 开发模式不是实时流式执行视图，只显示请求完成后保存的 trace。
+- Agent Chat 开发模式不是实时流式执行视图，只显示请求完成后保存的 route / workflow trace。
 - Agent JSON 仍依赖模型遵守协议；当前通过较高输出预算降低截断风险。
 - Agent Chat 的 diff 是轻量预览，不是完整三路 merge。
-- `/generate continue` 目前是本地确定性 orchestrator，不引入 LangGraph。
+- LangGraph 当前只接入 `/generate continue` 的 ContinueWritingGraph；planning workflow、Agent Chat 和后续完整 Project / World / Series / Volume / Arc / Plotline 子图仍未迁移。
 - Planning Reviewer 是轻量审阅，不等同完整 Consistency Reviewer。
 - 缺少章节目标 / 场景 / beat 时不阻断续写，只返回 warnings 并进入 trace。
 - Proposal 机制已实现最小闭环，但“编辑后接受”“合并到已有实体”和复杂冲突合并 UI 尚未实现。
@@ -196,5 +211,5 @@ cd plugin && npm run build
 
 结果：
 
-- 后端测试：`55 passed, 1 skipped`。
+- 后端测试：`61 passed, 1 skipped`。
 - 插件构建：TypeScript 检查和 esbuild production build 成功。

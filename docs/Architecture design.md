@@ -2900,11 +2900,11 @@ trace 记录请求、检索证据、writer prompt、reviewer 结果和 patch
 缺少章节目标、场景或 beat 时不阻断写作，只在 warnings 和 trace 中记录规划约束缺口。
 ```
 
-当前状态：已跑通。`/generate` 在 `mode == "continue"` 时进入本地确定性 ContinueWritingGraph，不引入 LangGraph 依赖；`/rewrite` 仍走原 `build_messages -> provider -> build_patch` 流程。续写 graph 固定执行 Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder、Trace Payload。Writer prompt 已注入 Hybrid RAG 的 `packed_context`、planning assets、top hits、当前文件、光标附近正文和用户 prompt，并移除了“当前版本没有完整 RAG”的旧描述。
+当前状态：已跑通，并已作为第一条 LangGraph 接入链路。`/generate` 在 `mode == "continue"` 时进入 LangGraph `StateGraph` 版 ContinueWritingGraph；`/rewrite` 仍走原 `build_messages -> provider -> build_patch` 流程。续写 graph 固定执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Patch Builder、Planning Reviewer、Response Builder、Trace Payload。Writer prompt 已注入 Hybrid RAG 的 `packed_context`、planning assets、top hits、当前文件、光标附近正文和用户 prompt，并移除了“当前版本没有完整 RAG”的旧描述。当前 LangGraph 只覆盖 ContinueWritingGraph，完整 Project / World / Series / Volume / Arc / Plotline 规划子图仍留到 Phase 10 后续增强。
 
 Planning Reviewer 先运行确定性检查，包括空输出、Markdown 代码块泄漏、解释性前后缀、双链密度、缺失 chapter_goal / scene_beat 规划资产、patch 目标和插入位置异常；随后使用同一个 generation model 做轻量 JSON reviewer，返回 `pass | warning | fail`、summary、warnings 和 evidence refs。`pass` 与 `warning` 返回可自动应用的 insert patch，warning 会透出到 response；`fail` 或 reviewer JSON 不可解析时返回 `partial_success`，保留 patch 预览但设置 `patch.auto_apply=false`。
 
-Trace 已记录原始 request、request planner 输出、retrieval request/response、writer prompt/result、deterministic reviewer findings、reviewer prompt/result、planning review、patch、final response，并在 token usage 中区分 writer / reviewer usage。
+Trace 已记录 LangGraph runner、原始 request、request planner 输出、retrieval request/response、writer prompt/result、deterministic reviewer findings、reviewer prompt/result、planning review、patch、final response，并在 token usage 中区分 writer / reviewer usage。
 
 ---
 
@@ -2929,7 +2929,7 @@ trace 记录上游规划证据
 正文反向更新规划 proposal 的最小入口
 ```
 
-当前状态：已完成续写闭环增强切片。`/generate mode=continue` 仍使用本地确定性 ContinueWritingGraph。Graph 在 Retrieve Context 后新增 Planning Constraints 阶段，从 Hybrid RAG 的 planning assets 和 top hits 中提取 chapter_goal、scene_list / scene、scene_beat 等结构化约束，并单独注入 Writer 与 Planning Reviewer prompt。Trace 已记录 `planning_constraints`。Planning Reviewer JSON 支持 `planning_deviation` proposal suggestion；步骤 11 后该 suggestion 会持久化为 pending proposal。后端不会直接写 vault。
+当前状态：已完成续写闭环增强切片。`/generate mode=continue` 使用 LangGraph `StateGraph` 版 ContinueWritingGraph。Graph 在 Retrieve Context 后新增 Planning Constraints 阶段，从 Hybrid RAG 的 planning assets 和 top hits 中提取 chapter_goal、scene_list / scene、scene_beat 等结构化约束，并单独注入 Writer 与 Planning Reviewer prompt。Trace 已记录 `planning_constraints`。Planning Reviewer JSON 支持 `planning_deviation` proposal suggestion；步骤 11 后该 suggestion 会持久化为 pending proposal。后端不会直接写 vault。
 
 ---
 
@@ -2959,7 +2959,7 @@ PlanReconcileGraph
 规划偏离 warning / proposal
 ```
 
-当前状态：已完成最小闭环。后端新增 LLM 驱动的 `/planning/expand` 与 `/planning/reconcile`，复用 Hybrid RAG 检索当前规划上下文，返回待授权 `AgentFileAction` 和 `ProposalSuggestion`，不直接写 vault。`/planning/expand` 当前覆盖 `chapter_to_scene_list` 与 `scene_list_to_beats`；`/planning/reconcile` 当前覆盖 draft 与 chapter_goal / scene_list / scene_beat 的反向对比。Obsidian Agent Chat 通过 `/expand scenes`、`/expand beats`、`/reconcile` slash 命令触发，并复用现有工具卡片授权流程。完整 Project / World / Series / Volume / Arc / Plotline 图留到后续阶段。
+当前状态：已完成最小闭环。后端新增 LLM 驱动的 `/planning/expand` 与 `/planning/reconcile`，复用 Hybrid RAG 检索当前规划上下文，返回待授权 `AgentFileAction` 和 `ProposalSuggestion`，不直接写 vault。`/planning/expand` 当前覆盖 `chapter_to_scene_list` 与 `scene_list_to_beats`；`/planning/reconcile` 当前覆盖 draft 与 chapter_goal / scene_list / scene_beat 的反向对比。Obsidian Agent Chat 通过 `/expand scenes`、`/expand beats`、`/reconcile` slash 命令触发，并复用现有工具卡片授权流程。后续补充的 `/agent/route` 已落地 Request Planner 最小切片：没有 slash 命令时，用 LLM 判断自然语言是否应进入 planning expand / reconcile，低置信或失败则降级到普通 Agent Chat。该切片不是完整 LangGraph；完整 Project / World / Series / Volume / Arc / Plotline 图留到后续阶段。
 
 ---
 

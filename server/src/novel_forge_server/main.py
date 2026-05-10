@@ -2,7 +2,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from .agent import build_agent_messages, parse_agent_response
+from .agent import build_agent_messages, build_agent_route_messages, parse_agent_response, parse_agent_route_response
 from .config import Settings, get_settings
 from .continue_writing import run_continue_writing_graph
 from .index_store import SQLiteIndexStore
@@ -15,6 +15,7 @@ from .retrieval import HybridRetriever
 from .schemas import (
     AgentChatRequest,
     AgentChatResponse,
+    AgentRouteResponse,
     FTSSearchRequest,
     FTSSearchResponse,
     GenerationRequest,
@@ -484,6 +485,71 @@ async def get_trace(
     if trace is None:
         raise HTTPException(status_code=404, detail="Trace not found.")
     return trace
+
+
+@app.post("/agent/route", response_model=AgentRouteResponse, dependencies=[Depends(require_api_key)])
+async def agent_route(
+    request: AgentChatRequest,
+    app_settings: Settings = Depends(get_settings),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> AgentRouteResponse:
+    messages = build_agent_route_messages(request)
+    trace_payload = {
+        "request": request.model_dump(),
+        "prompt": messages,
+        "model": app_settings.openai_model,
+        "workflow": "agent_route",
+    }
+    try:
+        provider = OpenAIProvider(
+            api_key=app_settings.openai_api_key,
+            base_url=app_settings.openai_base_url,
+        )
+        provider_result = await provider.generate(
+            messages,
+            model=app_settings.openai_model,
+            max_output_tokens=min(request.max_output_tokens or app_settings.max_output_tokens, 1000),
+            temperature=0,
+        )
+        response = parse_agent_route_response(
+            provider_result.text,
+            token_usage=provider_result.token_usage,
+            trace_id=request.request_id,
+        )
+        trace_store.save(
+            {
+                **trace_payload,
+                "provider_result": {
+                    "model": provider_result.model,
+                    "text": provider_result.text,
+                    "token_usage": provider_result.token_usage,
+                    "raw": provider_result.raw,
+                },
+                "response": response.model_dump(),
+            },
+            trace_id=request.request_id,
+        )
+        return response
+    except Exception as exc:
+        response = AgentRouteResponse(
+            status="partial_success",
+            route="agent_chat",
+            planning_mode=None,
+            user_prompt="",
+            confidence=None,
+            reason="Route planner failed; falling back to Agent Chat.",
+            warnings=[str(exc)],
+            trace_id=request.request_id,
+        )
+        trace_store.save(
+            {
+                **trace_payload,
+                "error": {"type": exc.__class__.__name__, "message": str(exc)},
+                "response": response.model_dump(),
+            },
+            trace_id=request.request_id,
+        )
+        return response
 
 
 @app.post("/agent/chat", response_model=AgentChatResponse, dependencies=[Depends(require_api_key)])

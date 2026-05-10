@@ -44,6 +44,12 @@ class FakeEmbeddingProvider:
         return [[float(text.count(term)) for term in self.terms] for text in texts]
 
 
+class FailingOpenAIProvider(FakeOpenAIProvider):
+    async def generate(self, messages, *, model, max_output_tokens, temperature=None):
+        self.__class__.calls.append(messages)
+        raise RuntimeError("provider unavailable")
+
+
 def reset_fake_provider(writer_text: str | None = None, reviewer_text: str | None = None) -> None:
     FakeOpenAIProvider.calls = []
     FakeOpenAIProvider.writer_text = writer_text or "沈照屏住呼吸，玄铁令在掌心低鸣，秘火映出墙缝里更深的一道旧痕。"
@@ -147,6 +153,7 @@ def test_generate_continue_runs_graph_retrieval_writer_reviewer_and_trace(tmp_pa
         assert "当前写作约束" in FakeOpenAIProvider.calls[1][1]["content"]
 
         trace = json.loads((tmp_path / "traces" / "continue-graph-1.json").read_text(encoding="utf-8"))
+        assert trace["runner"] == {"engine": "langgraph", "graph": "ContinueWritingGraph"}
         assert trace["request_planner"]["intent"] == "continue_writing"
         assert trace["retrieval"]["response"]["packed_context"]
         assert any(item["asset_type"] == "chapter_goal" for item in trace["planning_constraints"])
@@ -156,6 +163,33 @@ def test_generate_continue_runs_graph_retrieval_writer_reviewer_and_trace(tmp_pa
         assert trace["planning_reviewer"]["planning_review"]["status"] == "pass"
         assert trace["patch_builder"]["patch"]["operations"][0]["type"] == "insert_text"
         assert trace["final_response"]["trace_id"] == "continue-graph-1"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_continue_writer_failure_returns_error_response_and_trace(tmp_path, monkeypatch):
+    FailingOpenAIProvider.calls = []
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FailingOpenAIProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        sync_full_planning(client)
+
+        response = client.post("/generate", json=generation_request("writer-failure"))
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["status"] == "error"
+        assert payload["patch"] is None
+        assert any("provider unavailable" in warning for warning in payload["warnings"])
+
+        trace = json.loads((tmp_path / "traces" / "writer-failure.json").read_text(encoding="utf-8"))
+        assert trace["runner"] == {"engine": "langgraph", "graph": "ContinueWritingGraph"}
+        assert trace["error"]["type"] == "RuntimeError"
+        assert trace["final_response"]["status"] == "error"
+        assert trace["retrieval"]["response"]["packed_context"]
     finally:
         app.dependency_overrides.clear()
 
