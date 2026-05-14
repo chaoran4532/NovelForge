@@ -1,22 +1,11 @@
 # LangGraph Workflows
 
 > 本文件由 `server/scripts/generate_langgraph_mermaid.py` 生成。
-> Mermaid 内容来自当前后端 LangGraph compiled graph 的 `get_graph().draw_mermaid()`。
+> 所有 Mermaid 内容来自当前后端 LangGraph compiled graph 的 `get_graph().draw_mermaid()`。
 
-当前只包含代码中已经实现并可编译的 LangGraph graph；尚未实现的 Project / World / Arc / Plotline 等规划子图不会出现在这里。
+## System Overview
 
-## Graph 列表
-
-- `AgentOrchestratorGraph`：`/agent/chat` 的后端总控入口，负责识别意图、选择受控子 workflow 并汇总响应。
-- `ContinueWritingGraph`：`/generate mode=continue` 续写正文，包含 RAG、规划约束、Writer、Reviewer 和 patch。
-- `PlanningWorkflowGraph`：`/planning/expand` 与 `/planning/reconcile` 的规划扩展 / 反向对齐 workflow。
-- `AgentRouterGraph`：`/agent/route` 的兼容调试用轻量 Request Planner。
-- `AgentChatGraph`：Orchestrator 调用的普通 Agent Chat 子 workflow，包含 RAG、prompt、模型调用和 action 解析。
-- `RewriteGraph`：`/rewrite` 选区改写 workflow，生成单操作 patch。
-
-## AgentOrchestratorGraph
-
-`/agent/chat` 的后端总控入口，负责识别意图、选择受控子 workflow 并汇总响应。
+顶层 SystemGraph 将每个子图注册为 LangGraph subgraph node。`route` 节点根据 `task_plan.primary_task` 将请求分发到对应子图。
 
 ```mermaid
 ---
@@ -26,25 +15,45 @@ config:
 ---
 graph TD;
 	__start__([<p>__start__</p>]):::first
-	request_intake(request_intake)
+	intake(intake)
 	planner(planner)
-	retrieve_context(retrieve_context)
-	execute_route(execute_route)
+	retrieve(retrieve)
+	route(route)
 	response_builder(response_builder)
 	save_trace(save_trace)
 	error_response(error_response)
+	ContinueWritingGraph(ContinueWritingGraph)
+	PlanningWorkflowGraph(PlanningWorkflowGraph)
+	AgentChatGraph(AgentChatGraph)
+	RewriteGraph(RewriteGraph)
+	ConsistencyCheckGraph(ConsistencyCheckGraph)
 	__end__([<p>__end__</p>]):::last
-	__start__ --> request_intake;
-	execute_route -.-> error_response;
-	execute_route -.-> response_builder;
+	AgentChatGraph -.-> error_response;
+	AgentChatGraph -.-> response_builder;
+	ConsistencyCheckGraph -.-> error_response;
+	ConsistencyCheckGraph -.-> response_builder;
+	ContinueWritingGraph -.-> error_response;
+	ContinueWritingGraph -.-> response_builder;
+	PlanningWorkflowGraph -.-> error_response;
+	PlanningWorkflowGraph -.-> response_builder;
+	RewriteGraph -.-> error_response;
+	RewriteGraph -.-> response_builder;
+	__start__ --> intake;
+	intake -.-> error_response;
+	intake -.-> planner;
 	planner -.-> error_response;
-	planner -.-> retrieve_context;
-	request_intake -.-> error_response;
-	request_intake -.-> planner;
+	planner -.-> retrieve;
 	response_builder -.-> error_response;
 	response_builder -.-> save_trace;
-	retrieve_context -.-> error_response;
-	retrieve_context -.-> execute_route;
+	retrieve -.-> error_response;
+	retrieve -.-> route;
+	route -.-> AgentChatGraph;
+	route -.-> ConsistencyCheckGraph;
+	route -.-> ContinueWritingGraph;
+	route -.-> PlanningWorkflowGraph;
+	route -.-> RewriteGraph;
+	route -.-> error_response;
+	route -.-> response_builder;
 	error_response --> __end__;
 	save_trace --> __end__;
 	classDef default fill:#f2f0ff,line-height:1.2
@@ -52,9 +61,19 @@ graph TD;
 	classDef last fill:#bfb6fc
 ```
 
+## Subgraph List
+
+- **ContinueWritingGraph**：续写正文 — entity_linking → constraints → writer → enhanced_reviewer → [retry?] → auto_linker → patch_safety。
+- **PlanningWorkflowGraph**：规划扩展 / 对齐 — 按 workflow+mode 分支到 c2s / s2b / reconcile，含 planning_reviewer + revision loop。
+- **AgentChatGraph**：自由对话 Agent — RAG → prompt → LLM → action 解析。
+- **RewriteGraph**：选区改写 — prompt → LLM → patch_builder → response。
+- **ConsistencyCheckGraph**：事实一致性检查 — retrieve → LLM 冲突检测 → conflict report + proposals。
+- **AgentOrchestratorGraph**：Orchestrator 入口 — intake → planner → retrieve → route → subgraph。
+- **AgentRouterGraph**：兼容调试用轻量路由。
+
 ## ContinueWritingGraph
 
-`/generate mode=continue` 续写正文，包含 RAG、规划约束、Writer、Reviewer 和 patch。
+续写正文 — entity_linking → constraints → writer → enhanced_reviewer → [retry?] → auto_linker → patch_safety。
 
 ```mermaid
 ---
@@ -66,26 +85,34 @@ graph TD;
 	__start__([<p>__start__</p>]):::first
 	request_planner(request_planner)
 	retrieve_context(retrieve_context)
+	entity_linking(entity_linking)
 	planning_constraints(planning_constraints)
 	writer(writer)
 	patch_builder(patch_builder)
-	planning_reviewer(planning_reviewer)
+	enhanced_reviewer(enhanced_reviewer)
+	auto_linker(auto_linker)
+	patch_safety(patch_safety)
 	response_builder(response_builder)
 	save_trace(save_trace)
 	error_response(error_response)
 	__end__([<p>__end__</p>]):::last
 	__start__ --> request_planner;
+	auto_linker --> patch_safety;
+	enhanced_reviewer -.-> auto_linker;
+	enhanced_reviewer -.-> error_response;
+	enhanced_reviewer -.-> writer;
+	entity_linking --> planning_constraints;
+	patch_builder -.-> enhanced_reviewer;
 	patch_builder -.-> error_response;
-	patch_builder -.-> planning_reviewer;
+	patch_safety -.-> error_response;
+	patch_safety -.-> response_builder;
 	planning_constraints -.-> error_response;
 	planning_constraints -.-> writer;
-	planning_reviewer -.-> error_response;
-	planning_reviewer -.-> response_builder;
 	request_planner --> retrieve_context;
 	response_builder -.-> error_response;
 	response_builder -.-> save_trace;
+	retrieve_context -.-> entity_linking;
 	retrieve_context -.-> error_response;
-	retrieve_context -.-> planning_constraints;
 	writer -.-> error_response;
 	writer -.-> patch_builder;
 	error_response --> __end__;
@@ -97,7 +124,7 @@ graph TD;
 
 ## PlanningWorkflowGraph
 
-`/planning/expand` 与 `/planning/reconcile` 的规划扩展 / 反向对齐 workflow。
+规划扩展 / 对齐 — 按 workflow+mode 分支到 c2s / s2b / reconcile，含 planning_reviewer + revision loop。
 
 ```mermaid
 ---
@@ -108,56 +135,41 @@ config:
 graph TD;
 	__start__([<p>__start__</p>]):::first
 	request_planner(request_planner)
-	retrieve_context(retrieve_context)
-	prompt_builder(prompt_builder)
+	retrieve_expand(retrieve_expand)
+	retrieve_reconcile(retrieve_reconcile)
+	prompt_expand_c2s(prompt_expand_c2s)
+	prompt_expand_s2b(prompt_expand_s2b)
+	prompt_reconcile(prompt_reconcile)
 	provider(provider)
 	response_parser(response_parser)
+	planning_reviewer(planning_reviewer)
 	save_trace(save_trace)
 	error_response(error_response)
 	__end__([<p>__end__</p>]):::last
 	__start__ --> request_planner;
-	prompt_builder -.-> error_response;
-	prompt_builder -.-> provider;
+	planning_reviewer -.-> error_response;
+	planning_reviewer -.-> prompt_expand_c2s;
+	planning_reviewer -.-> prompt_expand_s2b;
+	planning_reviewer -.-> prompt_reconcile;
+	planning_reviewer -.-> save_trace;
+	prompt_expand_c2s -.-> error_response;
+	prompt_expand_c2s -.-> provider;
+	prompt_expand_s2b -.-> error_response;
+	prompt_expand_s2b -.-> provider;
+	prompt_reconcile -.-> error_response;
+	prompt_reconcile -.-> provider;
 	provider -.-> error_response;
 	provider -.-> response_parser;
 	request_planner -.-> error_response;
-	request_planner -.-> retrieve_context;
+	request_planner -.-> retrieve_expand;
+	request_planner -.-> retrieve_reconcile;
 	response_parser -.-> error_response;
-	response_parser -.-> save_trace;
-	retrieve_context -.-> error_response;
-	retrieve_context -.-> prompt_builder;
-	error_response --> __end__;
-	save_trace --> __end__;
-	classDef default fill:#f2f0ff,line-height:1.2
-	classDef first fill-opacity:0
-	classDef last fill:#bfb6fc
-```
-
-## AgentRouterGraph
-
-`/agent/route` 的兼容调试用轻量 Request Planner。
-
-```mermaid
----
-config:
-  flowchart:
-    curve: linear
----
-graph TD;
-	__start__([<p>__start__</p>]):::first
-	prompt_builder(prompt_builder)
-	provider(provider)
-	response_parser(response_parser)
-	save_trace(save_trace)
-	error_response(error_response)
-	__end__([<p>__end__</p>]):::last
-	__start__ --> prompt_builder;
-	prompt_builder -.-> error_response;
-	prompt_builder -.-> provider;
-	provider -.-> error_response;
-	provider -.-> response_parser;
-	response_parser -.-> error_response;
-	response_parser -.-> save_trace;
+	response_parser -.-> planning_reviewer;
+	retrieve_expand -.-> error_response;
+	retrieve_expand -.-> prompt_expand_c2s;
+	retrieve_expand -.-> prompt_expand_s2b;
+	retrieve_reconcile -.-> error_response;
+	retrieve_reconcile -.-> prompt_reconcile;
 	error_response --> __end__;
 	save_trace --> __end__;
 	classDef default fill:#f2f0ff,line-height:1.2
@@ -167,7 +179,7 @@ graph TD;
 
 ## AgentChatGraph
 
-Orchestrator 调用的普通 Agent Chat 子 workflow，包含 RAG、prompt、模型调用和 action 解析。
+自由对话 Agent — RAG → prompt → LLM → action 解析。
 
 ```mermaid
 ---
@@ -205,7 +217,7 @@ graph TD;
 
 ## RewriteGraph
 
-`/rewrite` 选区改写 workflow，生成单操作 patch。
+选区改写 — prompt → LLM → patch_builder → response。
 
 ```mermaid
 ---
@@ -231,6 +243,111 @@ graph TD;
 	provider -.-> patch_builder;
 	response_builder -.-> error_response;
 	response_builder -.-> save_trace;
+	error_response --> __end__;
+	save_trace --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
+```
+
+## ConsistencyCheckGraph
+
+事实一致性检查 — retrieve → LLM 冲突检测 → conflict report + proposals。
+
+```mermaid
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	retrieve_context(retrieve_context)
+	prompt_builder(prompt_builder)
+	provider(provider)
+	response_parser(response_parser)
+	save_trace(save_trace)
+	error_response(error_response)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> retrieve_context;
+	prompt_builder -.-> error_response;
+	prompt_builder -.-> provider;
+	provider -.-> error_response;
+	provider -.-> response_parser;
+	response_parser -.-> error_response;
+	response_parser -.-> save_trace;
+	retrieve_context -.-> error_response;
+	retrieve_context -.-> prompt_builder;
+	error_response --> __end__;
+	save_trace --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
+```
+
+## AgentOrchestratorGraph
+
+Orchestrator 入口 — intake → planner → retrieve → route → subgraph。
+
+```mermaid
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	request_intake(request_intake)
+	planner(planner)
+	retrieve_context(retrieve_context)
+	execute_route(execute_route)
+	response_builder(response_builder)
+	save_trace(save_trace)
+	error_response(error_response)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> request_intake;
+	execute_route -.-> error_response;
+	execute_route -.-> response_builder;
+	planner -.-> error_response;
+	planner -.-> retrieve_context;
+	request_intake -.-> error_response;
+	request_intake -.-> planner;
+	response_builder -.-> error_response;
+	response_builder -.-> save_trace;
+	retrieve_context -.-> error_response;
+	retrieve_context -.-> execute_route;
+	error_response --> __end__;
+	save_trace --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
+```
+
+## AgentRouterGraph
+
+兼容调试用轻量路由。
+
+```mermaid
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	prompt_builder(prompt_builder)
+	provider(provider)
+	response_parser(response_parser)
+	save_trace(save_trace)
+	error_response(error_response)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> prompt_builder;
+	prompt_builder -.-> error_response;
+	prompt_builder -.-> provider;
+	provider -.-> error_response;
+	provider -.-> response_parser;
+	response_parser -.-> error_response;
+	response_parser -.-> save_trace;
 	error_response --> __end__;
 	save_trace --> __end__;
 	classDef default fill:#f2f0ff,line-height:1.2

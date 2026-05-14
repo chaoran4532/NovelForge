@@ -200,6 +200,7 @@ def test_agent_orchestrator_continue_appends_to_current_file(tmp_path, monkeypat
             "warnings": [],
         },
         "沈照推开暗门，潮湿的风从黑暗里扑出。",
+        {"status": "pass", "summary": "规划审阅通过。", "warnings": [], "evidence_refs": [], "proposal_suggestions": []},
     )
     import novel_forge_server.main as main_module
 
@@ -235,7 +236,7 @@ def test_agent_orchestrator_continue_appends_to_current_file(tmp_path, monkeypat
         assert "沈照推开暗门" in payload["actions"][0]["new_text"]
         trace = json.loads((tmp_path / "traces" / "orchestrator-continue.json").read_text(encoding="utf-8"))
         assert trace["selected_workflow"] == "continue_current_file"
-        assert trace["executor"]["provider_result"]["text"] == "沈照推开暗门，潮湿的风从黑暗里扑出。"
+        assert trace["executor"]["trace_id"] is not None
     finally:
         app.dependency_overrides.clear()
 

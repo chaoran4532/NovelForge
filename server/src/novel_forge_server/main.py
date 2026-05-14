@@ -13,6 +13,8 @@ from .schemas import (
     AgentChatRequest,
     AgentChatResponse,
     AgentRouteResponse,
+    ConsistencyCheckRequest,
+    ConsistencyCheckResponse,
     FTSSearchRequest,
     FTSSearchResponse,
     GenerationRequest,
@@ -40,6 +42,7 @@ from .schemas import (
 from .trace_store import TraceStore
 from .vector_index import ChromaVectorIndex
 from .workflows.agent_graph import run_agent_orchestrator_graph, run_agent_route_graph
+from .workflows.consistency_graph import run_consistency_check_graph
 from .workflows.rewrite_graph import run_rewrite_graph
 from .workflows.typing import WorkflowRuntime
 
@@ -374,6 +377,36 @@ async def rewrite(
 ) -> GenerationResponse:
     normalized = request.model_copy(update={"mode": "rewrite"})
     return await _run_generation(normalized, app_settings, trace_store)
+
+
+@app.post("/check-consistency", response_model=ConsistencyCheckResponse, dependencies=[Depends(require_api_key)])
+async def check_consistency(
+    request: ConsistencyCheckRequest,
+    app_settings: Settings = Depends(get_settings),
+    trace_store: TraceStore = Depends(get_trace_store),
+) -> ConsistencyCheckResponse:
+    provider = OpenAIProvider(
+        api_key=app_settings.openai_api_key,
+        base_url=app_settings.openai_base_url,
+    )
+    response = await run_consistency_check_graph(
+        request,
+        runtime=WorkflowRuntime(
+            provider=provider,
+            retriever=build_hybrid_retriever(app_settings),
+            model=app_settings.openai_model,
+            max_output_tokens=request.max_output_tokens or app_settings.max_output_tokens,
+            trace_store=trace_store,
+        ),
+    )
+    return persist_response_proposals(
+        response,
+        app_settings=app_settings,
+        trace_store=trace_store,
+        request_id=request.request_id,
+        source_endpoint="/check-consistency",
+        trace_response_key="response",
+    )
 
 
 def build_vector_index(app_settings: Settings) -> ChromaVectorIndex:

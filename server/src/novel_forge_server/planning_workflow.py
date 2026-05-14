@@ -66,6 +66,9 @@ JSON schema:
 """
 
 
+MAX_PLANNING_REVISIONS = 1
+
+
 class PlanningWorkflowState(TypedDict, total=False):
     request: PlanningExpandRequest | PlanningReconcileRequest
     runtime: WorkflowRuntime
@@ -77,6 +80,8 @@ class PlanningWorkflowState(TypedDict, total=False):
     retrieval_context: RetrieveContextResponse
     prompt: list[dict[str, str]]
     provider_result: ProviderResult
+    planning_review: dict[str, Any]
+    revision_count: int
     response: PlanningWorkflowResponse
     error: Exception
 
@@ -142,26 +147,49 @@ async def run_planning_reconcile_workflow(
 def build_planning_workflow_graph():
     builder = StateGraph(PlanningWorkflowState)
     builder.add_node("request_planner", planning_request_planner_node)
-    builder.add_node("retrieve_context", planning_retrieve_context_node)
-    builder.add_node("prompt_builder", planning_prompt_builder_node)
+    builder.add_node("retrieve_expand", planning_retrieve_expand_node)
+    builder.add_node("retrieve_reconcile", planning_retrieve_reconcile_node)
+    builder.add_node("prompt_expand_c2s", planning_prompt_expand_c2s_node)
+    builder.add_node("prompt_expand_s2b", planning_prompt_expand_s2b_node)
+    builder.add_node("prompt_reconcile", planning_prompt_reconcile_node)
     builder.add_node("provider", planning_provider_node)
     builder.add_node("response_parser", planning_response_parser_node)
+    builder.add_node("planning_reviewer", planning_reviewer_node)
     builder.add_node("save_trace", planning_save_trace_node)
     builder.add_node("error_response", planning_error_response_node)
 
     builder.add_edge(START, "request_planner")
     builder.add_conditional_edges(
         "request_planner",
-        lambda state: route_on_error(state, "retrieve_context"),
-        {"retrieve_context": "retrieve_context", "error_response": "error_response"},
+        route_by_workflow_and_mode,
+        {
+            "error_response": "error_response",
+            "retrieve_expand": "retrieve_expand",
+            "retrieve_reconcile": "retrieve_reconcile",
+        },
     )
     builder.add_conditional_edges(
-        "retrieve_context",
-        lambda state: route_on_error(state, "prompt_builder"),
-        {"prompt_builder": "prompt_builder", "error_response": "error_response"},
+        "retrieve_expand",
+        route_after_retrieve_expand,
+        {"error_response": "error_response", "prompt_expand_c2s": "prompt_expand_c2s", "prompt_expand_s2b": "prompt_expand_s2b"},
     )
     builder.add_conditional_edges(
-        "prompt_builder",
+        "retrieve_reconcile",
+        lambda state: route_on_error(state, "prompt_reconcile"),
+        {"prompt_reconcile": "prompt_reconcile", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "prompt_expand_c2s",
+        lambda state: route_on_error(state, "provider"),
+        {"provider": "provider", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "prompt_expand_s2b",
+        lambda state: route_on_error(state, "provider"),
+        {"provider": "provider", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "prompt_reconcile",
         lambda state: route_on_error(state, "provider"),
         {"provider": "provider", "error_response": "error_response"},
     )
@@ -172,8 +200,19 @@ def build_planning_workflow_graph():
     )
     builder.add_conditional_edges(
         "response_parser",
-        lambda state: route_on_error(state, "save_trace"),
-        {"save_trace": "save_trace", "error_response": "error_response"},
+        lambda state: route_on_error(state, "planning_reviewer"),
+        {"planning_reviewer": "planning_reviewer", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "planning_reviewer",
+        route_after_planning_review,
+        {
+            "error_response": "error_response",
+            "prompt_expand_c2s": "prompt_expand_c2s",
+            "prompt_expand_s2b": "prompt_expand_s2b",
+            "prompt_reconcile": "prompt_reconcile",
+            "save_trace": "save_trace",
+        },
     )
     builder.add_edge("save_trace", END)
     builder.add_edge("error_response", END)
@@ -181,29 +220,80 @@ def build_planning_workflow_graph():
 
 
 def planning_request_planner_node(state: PlanningWorkflowState) -> dict[str, Any]:
+    try:
+        return {"revision_count": state.get("revision_count", 0)}
+    except Exception as exc:
+        return {"error": exc}
+
+
+def route_by_workflow_and_mode(state: PlanningWorkflowState) -> str:
+    if state.get("error"):
+        return "error_response"
+    if state["workflow"] == "planning_expand":
+        return "retrieve_expand"
+    return "retrieve_reconcile"
+
+
+def route_after_retrieve_expand(state: PlanningWorkflowState) -> str:
+    if state.get("error"):
+        return "error_response"
     request = state["request"]
+    if isinstance(request, PlanningExpandRequest) and request.mode == "scene_list_to_beats":
+        return "prompt_expand_s2b"
+    return "prompt_expand_c2s"
+
+
+async def planning_retrieve_expand_node(state: PlanningWorkflowState) -> dict[str, Any]:
     try:
-        if state["workflow"] == "planning_expand":
-            return {"retrieval_request": build_expand_retrieval_request(request)}
-        return {"retrieval_request": build_reconcile_retrieval_request(request)}
+        request = state["request"]
+        retrieval_request = build_expand_retrieval_request(request)
+        retrieval_context = await state["runtime"].retriever.retrieve(retrieval_request)
     except Exception as exc:
         return {"error": exc}
+    return {"retrieval_request": retrieval_request, "retrieval_context": retrieval_context}
 
 
-async def planning_retrieve_context_node(state: PlanningWorkflowState) -> dict[str, Any]:
+async def planning_retrieve_reconcile_node(state: PlanningWorkflowState) -> dict[str, Any]:
     try:
-        retrieval_context = await state["runtime"].retriever.retrieve(state["retrieval_request"])
+        request = state["request"]
+        retrieval_request = build_reconcile_retrieval_request(request)
+        retrieval_context = await state["runtime"].retriever.retrieve(retrieval_request)
     except Exception as exc:
         return {"error": exc}
-    return {"retrieval_context": retrieval_context}
+    return {"retrieval_request": retrieval_request, "retrieval_context": retrieval_context}
 
 
-def planning_prompt_builder_node(state: PlanningWorkflowState) -> dict[str, Any]:
+def planning_prompt_expand_c2s_node(state: PlanningWorkflowState) -> dict[str, Any]:
     try:
-        if state["workflow"] == "planning_expand":
-            prompt = build_expand_prompt(state["request"], state["retrieval_context"])
-        else:
-            prompt = build_reconcile_prompt(state["request"], state["retrieval_context"])
+        prompt = build_expand_prompt(state["request"], state["retrieval_context"])
+        if state.get("revision_count", 0) > 0:
+            review = state.get("planning_review", {})
+            if review.get("status") == "fail":
+                prompt[-1]["content"] += f"\n\n[修正请求] 上一版存在问题：{review.get('reason', '请检查并修正。')}"
+    except Exception as exc:
+        return {"error": exc}
+    return {"prompt": prompt}
+
+
+def planning_prompt_expand_s2b_node(state: PlanningWorkflowState) -> dict[str, Any]:
+    try:
+        prompt = build_expand_prompt(state["request"], state["retrieval_context"])
+        if state.get("revision_count", 0) > 0:
+            review = state.get("planning_review", {})
+            if review.get("status") == "fail":
+                prompt[-1]["content"] += f"\n\n[修正请求] 上一版存在问题：{review.get('reason', '请检查并修正。')}"
+    except Exception as exc:
+        return {"error": exc}
+    return {"prompt": prompt}
+
+
+def planning_prompt_reconcile_node(state: PlanningWorkflowState) -> dict[str, Any]:
+    try:
+        prompt = build_reconcile_prompt(state["request"], state["retrieval_context"])
+        if state.get("revision_count", 0) > 0:
+            review = state.get("planning_review", {})
+            if review.get("status") == "fail":
+                prompt[-1]["content"] += f"\n\n[修正请求] 上一版存在问题：{review.get('reason', '请检查并修正。')}"
     except Exception as exc:
         return {"error": exc}
     return {"prompt": prompt}
@@ -235,6 +325,53 @@ def planning_response_parser_node(state: PlanningWorkflowState) -> dict[str, Any
     except Exception as exc:
         return {"error": exc}
     return {"response": response}
+
+
+def planning_reviewer_node(state: PlanningWorkflowState) -> dict[str, Any]:
+    response = state["response"]
+    revision_count = state.get("revision_count", 0)
+    review = _review_planning_actions(response)
+    return {
+        "planning_review": review,
+        "revision_count": revision_count + 1,
+    }
+
+
+def _review_planning_actions(response: PlanningWorkflowResponse) -> dict[str, Any]:
+    if not response.actions:
+        return {"status": "pass", "reason": "No actions to review."}
+
+    issues: list[str] = []
+    for action in response.actions:
+        if action.type == "create_file":
+            if not action.target_path or not action.target_path.endswith(".md"):
+                issues.append(f"Create action target_path is not a .md file: {action.target_path}")
+            if action.content and "nf_type" not in action.content:
+                issues.append(f"Created file {action.target_path} may be missing nf_type in frontmatter.")
+
+        if action.type == "modify_file":
+            if not action.old_text:
+                issues.append(f"Modify action on {action.target_path} is missing old_text.")
+
+    if issues:
+        return {"status": "fail", "reason": "; ".join(issues)}
+    return {"status": "pass", "reason": "Planning actions pass structural review."}
+
+
+def route_after_planning_review(state: PlanningWorkflowState) -> str:
+    if state.get("error"):
+        return "error_response"
+    review = state.get("planning_review", {})
+    revision_count = state.get("revision_count", 0)
+    if review.get("status") == "fail" and revision_count < MAX_PLANNING_REVISIONS:
+        workflow = state.get("workflow", "")
+        if workflow == "planning_expand":
+            request = state["request"]
+            if isinstance(request, PlanningExpandRequest) and request.mode == "scene_list_to_beats":
+                return "prompt_expand_s2b"
+            return "prompt_expand_c2s"
+        return "prompt_reconcile"
+    return "save_trace"
 
 
 def planning_save_trace_node(state: PlanningWorkflowState) -> dict[str, Any]:
@@ -275,10 +412,11 @@ def build_planning_trace_payload(state: PlanningWorkflowState) -> dict[str, Any]
             graph="PlanningWorkflowGraph",
             stages=[
                 "Request Planner",
-                "Retrieve Context",
-                "Prompt Builder",
+                "Retrieve Context (branch)",
+                "Prompt Builder (branch)",
                 "Provider",
                 "Response Parser",
+                "Planning Reviewer",
                 "Trace Payload",
             ],
             request_payload=state["request_payload"],

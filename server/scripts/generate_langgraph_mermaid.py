@@ -24,7 +24,7 @@ warnings.simplefilter("ignore")
 GraphBuilder = Callable[[], object]
 
 
-def load_graph_builders() -> list[tuple[str, str, GraphBuilder]]:
+def load_subgraphs() -> list[tuple[str, str, GraphBuilder]]:
     with redirect_stderr(StringIO()):
         from novel_forge_server.continue_writing import build_continue_writing_state_graph
         from novel_forge_server.planning_workflow import build_planning_workflow_graph
@@ -34,78 +34,102 @@ def load_graph_builders() -> list[tuple[str, str, GraphBuilder]]:
             build_agent_route_state_graph,
         )
         from novel_forge_server.workflows.rewrite_graph import build_rewrite_state_graph
+        from novel_forge_server.workflows.consistency_graph import build_consistency_check_graph
 
     return [
         (
-            "AgentOrchestratorGraph",
-            "`/agent/chat` 的后端总控入口，负责识别意图、选择受控子 workflow 并汇总响应。",
-            build_agent_orchestrator_state_graph,
-        ),
-        (
             "ContinueWritingGraph",
-            "`/generate mode=continue` 续写正文，包含 RAG、规划约束、Writer、Reviewer 和 patch。",
+            "续写正文 — entity_linking → constraints → writer → enhanced_reviewer → [retry?] → auto_linker → patch_safety。",
             build_continue_writing_state_graph,
         ),
         (
             "PlanningWorkflowGraph",
-            "`/planning/expand` 与 `/planning/reconcile` 的规划扩展 / 反向对齐 workflow。",
+            "规划扩展 / 对齐 — 按 workflow+mode 分支到 c2s / s2b / reconcile，含 planning_reviewer + revision loop。",
             build_planning_workflow_graph,
         ),
         (
-            "AgentRouterGraph",
-            "`/agent/route` 的兼容调试用轻量 Request Planner。",
-            build_agent_route_state_graph,
-        ),
-        (
             "AgentChatGraph",
-            "Orchestrator 调用的普通 Agent Chat 子 workflow，包含 RAG、prompt、模型调用和 action 解析。",
+            "自由对话 Agent — RAG → prompt → LLM → action 解析。",
             build_agent_chat_state_graph,
         ),
         (
             "RewriteGraph",
-            "`/rewrite` 选区改写 workflow，生成单操作 patch。",
+            "选区改写 — prompt → LLM → patch_builder → response。",
             build_rewrite_state_graph,
+        ),
+        (
+            "ConsistencyCheckGraph",
+            "事实一致性检查 — retrieve → LLM 冲突检测 → conflict report + proposals。",
+            build_consistency_check_graph,
+        ),
+        (
+            "AgentOrchestratorGraph",
+            "Orchestrator 入口 — intake → planner → retrieve → route → subgraph。",
+            build_agent_orchestrator_state_graph,
+        ),
+        (
+            "AgentRouterGraph",
+            "兼容调试用轻量路由。",
+            build_agent_route_state_graph,
         ),
     ]
 
 
 def main() -> None:
-    graph_builders = load_graph_builders()
-    sections = [
+    subgraphs = load_subgraphs()
+
+    sections: list[str] = [
         "# LangGraph Workflows",
         "",
         "> 本文件由 `server/scripts/generate_langgraph_mermaid.py` 生成。",
-        "> Mermaid 内容来自当前后端 LangGraph compiled graph 的 `get_graph().draw_mermaid()`。",
+        "> 所有 Mermaid 内容来自当前后端 LangGraph compiled graph 的 `get_graph().draw_mermaid()`。",
         "",
-        "当前只包含代码中已经实现并可编译的 LangGraph graph；尚未实现的 Project / World / Arc / Plotline 等规划子图不会出现在这里。",
+        "## System Overview",
         "",
-        "## Graph 列表",
+        "顶层 SystemGraph 将每个子图注册为 LangGraph subgraph node。`route` 节点根据 `task_plan.primary_task` 将请求分发到对应子图。",
         "",
     ]
 
-    for name, description, _ in graph_builders:
-        sections.append(f"- `{name}`：{description}")
+    # SystemGraph overview
+    try:
+        with redirect_stderr(StringIO()):
+            from novel_forge_server.workflows.system_graph import build_system_graph
+        system_graph = build_system_graph()
+        system_mermaid = system_graph.get_graph().draw_mermaid().strip()
+        sections.extend([
+            "```mermaid",
+            system_mermaid,
+            "```",
+            "",
+        ])
+    except Exception as exc:
+        sections.append(f"> SystemGraph 编译失败：{exc}")
+        sections.append("")
 
+    sections.extend([
+        "## Subgraph List",
+        "",
+    ])
+    for name, description, _ in subgraphs:
+        sections.append(f"- **{name}**：{description}")
     sections.append("")
 
-    for name, description, builder in graph_builders:
+    for name, description, builder in subgraphs:
         graph = builder()
         mermaid = graph.get_graph().draw_mermaid().strip()
-        sections.extend(
-            [
-                f"## {name}",
-                "",
-                description,
-                "",
-                "```mermaid",
-                mermaid,
-                "```",
-                "",
-            ]
-        )
+        sections.extend([
+            f"## {name}",
+            "",
+            description,
+            "",
+            "```mermaid",
+            mermaid,
+            "```",
+            "",
+        ])
 
     OUTPUT_PATH.write_text("\n".join(sections), encoding="utf-8")
-    print(f"Wrote {OUTPUT_PATH.relative_to(REPO_ROOT)}")
+    print(f"Wrote {OUTPUT_PATH.relative_to(REPO_ROOT)} ({len(sections)} lines)")
 
 
 if __name__ == "__main__":

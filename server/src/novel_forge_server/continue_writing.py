@@ -21,6 +21,9 @@ from .schemas import (
 from .trace_store import TraceStore
 
 
+MAX_RETRY_COUNT = 1
+
+
 class ContinueWritingState(TypedDict, total=False):
     request: GenerationRequest
     provider: GenerationProvider
@@ -31,11 +34,15 @@ class ContinueWritingState(TypedDict, total=False):
     request_plan: dict[str, Any]
     retrieval_request: RetrieveContextRequest
     retrieval_context: RetrieveContextResponse
+    linked_entities: list[dict[str, Any]]
     planning_constraints: list[dict[str, Any]]
     writer_prompt: list[dict[str, str]]
     writer_result: ProviderResult
+    retry_count: int
     patch: Patch
     deterministic_findings: list[dict[str, Any]]
+    auto_linked_text: str
+    patch_safety_findings: list[dict[str, Any]]
     reviewer_prompt: list[dict[str, str]]
     reviewer_result: ProviderResult
     planning_review: PlanningReviewResult
@@ -83,10 +90,13 @@ def build_continue_writing_state_graph():
     builder = StateGraph(ContinueWritingState)
     builder.add_node("request_planner", request_planner_node)
     builder.add_node("retrieve_context", retrieve_context_node)
+    builder.add_node("entity_linking", entity_linking_node)
     builder.add_node("planning_constraints", planning_constraints_node)
     builder.add_node("writer", writer_node)
     builder.add_node("patch_builder", patch_builder_node)
-    builder.add_node("planning_reviewer", planning_reviewer_node)
+    builder.add_node("enhanced_reviewer", enhanced_reviewer_node)
+    builder.add_node("auto_linker", auto_linker_node)
+    builder.add_node("patch_safety", patch_safety_node)
     builder.add_node("response_builder", response_builder_node)
     builder.add_node("save_trace", save_trace_node)
     builder.add_node("error_response", error_response_node)
@@ -96,50 +106,43 @@ def build_continue_writing_state_graph():
     builder.add_conditional_edges(
         "retrieve_context",
         route_after_retrieve_context,
-        {
-            "error_response": "error_response",
-            "planning_constraints": "planning_constraints",
-        },
+        {"error_response": "error_response", "entity_linking": "entity_linking"},
     )
+    builder.add_edge("entity_linking", "planning_constraints")
     builder.add_conditional_edges(
         "planning_constraints",
         route_after_planning_constraints,
-        {
-            "error_response": "error_response",
-            "writer": "writer",
-        },
+        {"error_response": "error_response", "writer": "writer"},
     )
     builder.add_conditional_edges(
         "writer",
         route_after_writer,
-        {
-            "error_response": "error_response",
-            "patch_builder": "patch_builder",
-        },
+        {"error_response": "error_response", "patch_builder": "patch_builder"},
     )
     builder.add_conditional_edges(
         "patch_builder",
         route_after_patch_builder,
-        {
-            "error_response": "error_response",
-            "planning_reviewer": "planning_reviewer",
-        },
+        {"error_response": "error_response", "enhanced_reviewer": "enhanced_reviewer"},
     )
     builder.add_conditional_edges(
-        "planning_reviewer",
+        "enhanced_reviewer",
         route_after_reviewer,
         {
             "error_response": "error_response",
-            "response_builder": "response_builder",
+            "writer": "writer",
+            "auto_linker": "auto_linker",
         },
+    )
+    builder.add_edge("auto_linker", "patch_safety")
+    builder.add_conditional_edges(
+        "patch_safety",
+        route_after_patch_safety,
+        {"error_response": "error_response", "response_builder": "response_builder"},
     )
     builder.add_conditional_edges(
         "response_builder",
         route_after_response_builder,
-        {
-            "error_response": "error_response",
-            "save_trace": "save_trace",
-        },
+        {"error_response": "error_response", "save_trace": "save_trace"},
     )
     builder.add_edge("save_trace", END)
     builder.add_edge("error_response", END)
@@ -184,31 +187,59 @@ def planning_constraints_node(state: ContinueWritingState) -> dict[str, Any]:
 
 
 async def writer_node(state: ContinueWritingState) -> dict[str, Any]:
+    prompt = list(state["writer_prompt"])
+    retry_count = state.get("retry_count", 0)
+    if retry_count > 0:
+        retry_note = _build_retry_note(state)
+        prompt[-1]["content"] += retry_note
     try:
         writer_result = await state["provider"].generate(
-            state["writer_prompt"],
+            prompt,
             model=state["model"],
             max_output_tokens=state["max_output_tokens"],
         )
     except Exception as exc:
         return {"error": exc}
-    return {"writer_result": writer_result}
+    return {"writer_result": writer_result, "retry_count": retry_count + 1}
+
+
+def _build_retry_note(state: ContinueWritingState) -> str:
+    planning_review = state.get("planning_review")
+    deterministic = state.get("deterministic_findings") or []
+    parts: list[str] = []
+    if planning_review:
+        parts.append(f"\n\n[修订请求] 上一版被 reviewer 标记为 {planning_review.status}。")
+        if planning_review.summary:
+            parts.append(f"Reviewer 摘要：{planning_review.summary}")
+        if planning_review.warnings:
+            parts.append("Reviewer warnings：")
+            for w in planning_review.warnings[:5]:
+                parts.append(f"  - {w}")
+    if deterministic:
+        fail_findings = [f for f in deterministic if f.get("severity") == "fail"]
+        if fail_findings:
+            parts.append("确定性检查问题：")
+            for f in fail_findings:
+                parts.append(f"  - {f.get('message', f.get('code', ''))}")
+    return "\n".join(parts) if parts else "\n\n[修订请求] 请根据 reviewer 反馈修正上一版内容。"
 
 
 def patch_builder_node(state: ContinueWritingState) -> dict[str, Any]:
+    generated_text = state["writer_result"].text
     try:
-        patch = build_patch(state["request"], state["writer_result"].text)
+        patch = build_patch(state["request"], generated_text)
         deterministic_findings = deterministic_review(
             state["request"],
-            state["writer_result"].text,
+            generated_text,
             state["retrieval_context"],
             patch,
         )
-        reviewer_prompt = build_planning_reviewer_prompt(
+        reviewer_prompt = build_enhanced_reviewer_prompt(
             state["request"],
             state["retrieval_context"],
             state["planning_constraints"],
-            state["writer_result"].text,
+            state["linked_entities"],
+            generated_text,
             patch,
             deterministic_findings,
         )
@@ -221,33 +252,111 @@ def patch_builder_node(state: ContinueWritingState) -> dict[str, Any]:
     }
 
 
-async def planning_reviewer_node(state: ContinueWritingState) -> dict[str, Any]:
+async def enhanced_reviewer_node(state: ContinueWritingState) -> dict[str, Any]:
     try:
         reviewer_result = await state["provider"].generate(
             state["reviewer_prompt"],
             model=state["model"],
-            max_output_tokens=800,
+            max_output_tokens=1200,
         )
     except Exception as exc:
         return {"error": exc}
     return {"reviewer_result": reviewer_result}
 
 
+def auto_linker_node(state: ContinueWritingState) -> dict[str, Any]:
+    generated_text = state["writer_result"].text
+    linked_entities = state.get("linked_entities") or []
+    try:
+        auto_linked = _apply_auto_linking(generated_text, linked_entities)
+    except Exception as exc:
+        return {"error": exc}
+    return {"auto_linked_text": auto_linked}
+
+
+def _apply_auto_linking(text: str, linked_entities: list[dict[str, Any]]) -> str:
+    if not linked_entities:
+        return text
+    MAX_LINKS = 3
+    linked_count = 0
+    result = text
+    for entity in linked_entities:
+        name = entity.get("name", "")
+        if len(name) < 2 or f"[[{name}]]" in result:
+            continue
+        if linked_count >= MAX_LINKS:
+            break
+        if name in result:
+            result = result.replace(name, f"[[{name}]]", 1)
+            linked_count += 1
+    return result
+
+
+def patch_safety_node(state: ContinueWritingState) -> dict[str, Any]:
+    request = state["request"]
+    patch = state["patch"]
+    auto_linked = state.get("auto_linked_text") or state["writer_result"].text
+    findings: list[dict[str, Any]] = []
+
+    if auto_linked != state["writer_result"].text:
+        updated_patch = _rebuild_patch_with_text(patch, auto_linked)
+        patch = updated_patch
+    else:
+        updated_patch = patch
+
+    if not auto_linked.strip():
+        findings.append({"severity": "fail", "code": "empty_text", "message": "Generated text is empty after processing."})
+
+    for op in updated_patch.operations:
+        if op.type == "insert_text" and (op.line is None or op.ch is None):
+            findings.append({"severity": "fail", "code": "invalid_cursor", "message": "Insert operation missing valid cursor position."})
+        if op.type == "replace_range" and (op.start is None or op.end is None):
+            findings.append({"severity": "fail", "code": "invalid_range", "message": "Replace operation missing valid range."})
+
+    if updated_patch.target_file != request.current_file:
+        findings.append({"severity": "fail", "code": "target_mismatch", "message": "Patch target differs from request file."})
+
+    return {
+        "patch": updated_patch,
+        "auto_linked_text": auto_linked,
+        "patch_safety_findings": findings,
+    }
+
+
+def _rebuild_patch_with_text(patch: Patch, new_text: str) -> Patch:
+    new_operations = []
+    for op in patch.operations:
+        new_operations.append(op.model_copy(update={"text": new_text, "new_text": new_text}))
+    return patch.model_copy(update={"operations": new_operations})
+
+
+def route_after_patch_safety(state: ContinueWritingState) -> str:
+    if state.get("error"):
+        return "error_response"
+    findings = state.get("patch_safety_findings") or []
+    if any(f.get("severity") == "fail" for f in findings):
+        return "error_response"
+    return "response_builder"
+
+
 def response_builder_node(state: ContinueWritingState) -> dict[str, Any]:
     try:
         planning_review = parse_planning_review(
             state["reviewer_result"].text,
-            state["deterministic_findings"],
+            (state.get("deterministic_findings") or []) + (state.get("patch_safety_findings") or []),
             state["retrieval_context"],
         )
+        linked_text = state.get("auto_linked_text") or state["writer_result"].text
         response_patch = patch_for_review(state["patch"], planning_review)
+        if linked_text != state["writer_result"].text:
+            response_patch = _rebuild_patch_with_text(response_patch, linked_text)
         token_usage = combine_token_usage(
             state["writer_result"].token_usage,
             state["reviewer_result"].token_usage,
         )
         response = build_success_response(
             state["request"],
-            state["writer_result"].text,
+            linked_text,
             response_patch,
             state["retrieval_context"],
             planning_review,
@@ -300,7 +409,29 @@ def error_response_node(state: ContinueWritingState) -> dict[str, Any]:
 def route_after_retrieve_context(state: ContinueWritingState) -> str:
     if state.get("error"):
         return "error_response"
-    return "planning_constraints"
+    return "entity_linking"
+
+
+def entity_linking_node(state: ContinueWritingState) -> dict[str, Any]:
+    retrieval_context = state["retrieval_context"]
+    linked = _extract_linked_entities(retrieval_context)
+    return {"linked_entities": linked, "retry_count": state.get("retry_count", 0)}
+
+
+def _extract_linked_entities(retrieval_context: RetrieveContextResponse) -> list[dict[str, Any]]:
+    entities: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for hit in retrieval_context.hits:
+        for name in hit.matched_entities:
+            if name not in seen:
+                seen.add(name)
+                entities.append({
+                    "name": name,
+                    "file_path": hit.file_path,
+                    "score": hit.score,
+                })
+    entities.sort(key=lambda e: e["score"], reverse=True)
+    return entities[:20]
 
 
 def route_after_planning_constraints(state: ContinueWritingState) -> str:
@@ -318,13 +449,17 @@ def route_after_writer(state: ContinueWritingState) -> str:
 def route_after_patch_builder(state: ContinueWritingState) -> str:
     if state.get("error"):
         return "error_response"
-    return "planning_reviewer"
+    return "enhanced_reviewer"
 
 
 def route_after_reviewer(state: ContinueWritingState) -> str:
     if state.get("error"):
         return "error_response"
-    return "response_builder"
+    planning_review = state.get("planning_review")
+    retry_count = state.get("retry_count", 0)
+    if planning_review and planning_review.status == "fail" and retry_count < MAX_RETRY_COUNT:
+        return "writer"
+    return "auto_linker"
 
 
 def route_after_response_builder(state: ContinueWritingState) -> str:
@@ -345,10 +480,13 @@ def build_trace_payload(state: ContinueWritingState) -> dict[str, Any]:
         "stages": [
             "Request Planner",
             "Retrieve Context",
+            "Entity Linking",
             "Planning Constraints",
             "Writer",
-            "Planning Reviewer",
             "Patch Builder",
+            "Enhanced Reviewer",
+            "Auto Linker",
+            "Patch Safety",
             "Trace Payload",
         ],
         "request_planner": state.get("request_plan"),
@@ -554,50 +692,63 @@ def deterministic_review(
     return findings
 
 
-def build_planning_reviewer_prompt(
+def build_enhanced_reviewer_prompt(
     request: GenerationRequest,
     retrieval_context: RetrieveContextResponse,
     planning_constraints: list[dict[str, Any]],
+    linked_entities: list[dict[str, Any]],
     generated_text: str,
     patch: Patch,
     deterministic_findings: list[dict[str, Any]],
 ) -> list[dict[str, str]]:
-    content = f"""你是 NovelForge Planning Reviewer。检查续写是否尊重章节目标、场景、beat、检索上下文和补丁边界。
+    entity_lines = []
+    for e in linked_entities[:10]:
+        entity_lines.append(f"- {e['name']} (see {e.get('file_path', '?')})")
+    entity_list = "\n".join(entity_lines) if entity_lines else "(no linked entities found)"
 
-只返回 JSON，不要输出 Markdown 代码块。JSON schema:
-{{"status":"pass|warning|fail","summary":"一句话结论","warnings":["..."],"evidence_refs":["..."],"proposal_suggestions":[{{"proposal_type":"planning_deviation","target_path":"可选规划文件路径","summary":"建议摘要","rationale":"为什么需要反向更新规划","risk_level":"low|medium|high","evidence_refs":["..."],"payload":{{}}}}]}}
+    content = f"""You are the NovelForge Enhanced Reviewer. Perform three checks on the continuation text: planning alignment, factual grounding, consistency.
 
-当前文件：{request.current_file}
-作者要求：{request.user_prompt.strip() or "(无)"}
+Return only JSON, no Markdown code blocks. JSON schema:
+{{"status":"pass|warning|fail","summary":"one-line conclusion","warnings":["..."],"evidence_refs":["..."],"grounding_issues":["..."],"consistency_issues":["..."],"proposal_suggestions":[{{"proposal_type":"planning_deviation|new_fact|new_relation|planning_asset_update","target_path":"planning file path","summary":"suggestion","rationale":"why","risk_level":"low|medium|high","evidence_refs":["..."],"payload":{{}}}}]}}
 
-当前写作约束：
+Current file: {request.current_file}
+Author request: {request.user_prompt.strip() or "(none)"}
+
+Writing constraints (planning alignment):
 {format_planning_constraints(planning_constraints)}
 
-RAG / planning context：
-{retrieval_context.packed_context or "(未检索到)"}
+Linked entities:
+{entity_list}
 
-Top hits：
+RAG / planning context:
+{retrieval_context.packed_context or "(not retrieved)"}
+
+Top hits:
 {json.dumps([hit.model_dump() for hit in retrieval_context.hits[:8]], ensure_ascii=False)}
 
-Writer output：
+Writer output:
 {generated_text}
 
-Patch preview：
+Patch preview:
 {json.dumps(patch.model_dump(), ensure_ascii=False)}
 
-Deterministic reviewer findings：
+Deterministic reviewer findings:
 {json.dumps(deterministic_findings, ensure_ascii=False)}
 
-判定标准：
-- pass: 可以自动应用。
-- warning: 可以自动应用，但 response 必须透出 warnings。
-- fail: 不应自动应用；事实、规划、格式或补丁边界存在严重问题。
-- 明确检查 Writer output 是否偏离当前 chapter_goal、scene_list / scene、scene_beat。
-- 如果正文偏离规划但可能值得保留，在 warning 或 fail 中返回 planning_deviation proposal_suggestions；不要为“缺少规划资产”本身生成 proposal_suggestions。"""
+Three checks:
+1. Planning alignment: does the text deviate from chapter_goal / scene_list / scene_beat.
+2. Grounding: can the continuation be grounded in the retrieved context. Only flag as issue when clearly fabricating confirmed facts.
+3. Consistency: contradictions with existing lore, character relationships, timeline. List in consistency_issues.
+
+Judgment:
+- pass: all three checks pass, auto-apply.
+- warning: minor issues, auto-apply with warnings.
+- fail: serious issues (fact conflicts, fabrication, unacceptable planning deviation), should not auto-apply.
+- If deviation is potentially valuable, return planning_deviation proposal. If new facts are supplemented, return new_fact or new_relation proposal."""
     return [
         {
             "role": "system",
-            "content": "你是轻量规划审阅器，只返回完整可解析 JSON。",
+            "content": "You are the NovelForge Enhanced Reviewer. Perform planning alignment + factual grounding + consistency checks. Return only valid JSON.",
         },
         {"role": "user", "content": content},
     ]

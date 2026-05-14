@@ -150,7 +150,7 @@ def test_generate_continue_runs_graph_retrieval_writer_reviewer_and_trace(tmp_pa
         assert "当前写作约束" in FakeOpenAIProvider.calls[0][1]["content"]
         assert "目标：让" in FakeOpenAIProvider.calls[0][1]["content"]
         assert "Beat：玄铁令低鸣" in FakeOpenAIProvider.calls[0][1]["content"]
-        assert "当前写作约束" in FakeOpenAIProvider.calls[1][1]["content"]
+        assert "Enhanced Reviewer" in FakeOpenAIProvider.calls[1][0]["content"]
 
         trace = json.loads((tmp_path / "traces" / "continue-graph-1.json").read_text(encoding="utf-8"))
         assert trace["runner"] == {"engine": "langgraph", "graph": "ContinueWritingGraph"}

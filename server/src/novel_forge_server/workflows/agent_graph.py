@@ -10,18 +10,23 @@ from novel_forge_server.agent import (
     parse_agent_response,
     parse_agent_route_response,
 )
+from novel_forge_server.continue_writing import run_continue_writing_graph
 from novel_forge_server.planning_workflow import run_planning_expand_workflow, run_planning_reconcile_workflow
 from novel_forge_server.schemas import (
     AgentChatRequest,
     AgentChatResponse,
     AgentFileAction,
     AgentRouteResponse,
+    CursorPosition,
+    GenerationRequest,
+    GenerationResponse,
     PlanningExpandMode,
     PlanningExpandRequest,
     PlanningReconcileRequest,
     RetrieveContextRequest,
     RetrieveContextResponse,
     TokenUsage,
+    WritePolicy,
 )
 
 from .runtime import error_payload, load_json_object, provider_result_payload, route_on_error, workflow_trace_base
@@ -38,13 +43,24 @@ OrchestratorTarget = Literal[
 
 
 ORCHESTRATOR_SYSTEM_PROMPT = """你是 NovelForge 的 Agent Orchestrator。
-你只负责理解用户请求、选择受控执行路径、输出简短计划 JSON；不要生成正文、不要生成文件 actions。
+你只负责理解用户请求、选择受控执行路径、评估风险、输出计划 JSON；不要生成正文、不要生成文件 actions。
 
 只输出 JSON 对象，不要输出 Markdown 代码块。
 
-JSON schema:
+JSON schema（新 task_plan 格式，推荐）:
 {
-  "target_workflow": "planning_expand | planning_reconcile | continue_current_file | general_agent_chat | clarify_or_unsupported",
+  "task_plan": {
+    "primary_task": "planning_expand | planning_reconcile | continue_current_file | general_agent_chat | clarify_or_unsupported",
+    "subtasks": [],
+    "risk_level": "low | medium | high",
+    "budget": {
+      "max_writer_calls": 3,
+      "max_reviewer_calls": 3,
+      "max_tool_calls": 5
+    },
+    "required_reviewers": ["grounding", "consistency", "patch_safety"],
+    "write_mode": "append | replace | none"
+  },
   "planning_mode": "chapter_to_scene_list | scene_list_to_beats | null",
   "user_prompt": "转发给目标 workflow 的补充要求",
   "summary": "一句中文计划摘要",
@@ -52,13 +68,20 @@ JSON schema:
   "warnings": []
 }
 
+兼容模式：也可以只用 target_workflow 字段（旧格式），后台会自动推导 task_plan。
+
+risk_level 判定：
+- low: 纯问答、查询、不涉及文件写入或设定变更。
+- medium: 需要写入文件但变更范围可控（续写、改写）。
+- high: 引入新实体、核心人物/世界观变更、批量创建规划文件。
+
 路由规则：
-- 用户要求拆场景、生成场景列表、把章节目标细化成场景，或输入 /expand scenes，选择 planning_expand + chapter_to_scene_list。
-- 用户要求拆 beat、生成节拍、把场景列表细化成 beat，或输入 /expand beats，选择 planning_expand + scene_list_to_beats。
-- 用户要求对齐规划、反向更新规划、检查正文是否偏离规划、同步正文变化到规划，或输入 /reconcile，选择 planning_reconcile。
-- 用户要求继续写、续写、往当前章节后面写，选择 continue_current_file。
-- 普通问答、整理设定、创建文件、自由文件操作、无法明确归入受控规划/续写的请求，选择 general_agent_chat。
-- 需要写入但没有当前文件时，选择 clarify_or_unsupported。
+- 用户要求拆场景、生成场景列表、把章节目标细化成场景，或输入 /expand scenes → primary_task=planning_expand + planning_mode=chapter_to_scene_list。
+- 用户要求拆 beat、生成节拍、把场景列表细化成 beat，或输入 /expand beats → primary_task=planning_expand + planning_mode=scene_list_to_beats。
+- 用户要求对齐规划、反向更新规划、检查正文是否偏离规划、同步正文变化到规划，或输入 /reconcile → primary_task=planning_reconcile。
+- 用户要求继续写、续写、往当前章节后面写 → primary_task=continue_current_file。
+- 普通问答、整理设定、创建文件、自由文件操作、无法明确归入受控规划/续写的请求 → primary_task=general_agent_chat。
+- 需要写入但没有当前文件时 → primary_task=clarify_or_unsupported。
 """
 
 
@@ -571,16 +594,8 @@ def parse_orchestrator_plan(
             token_usage=token_usage,
         )
 
-    target = payload.get("target_workflow")
-    if target not in {
-        "planning_expand",
-        "planning_reconcile",
-        "continue_current_file",
-        "general_agent_chat",
-        "clarify_or_unsupported",
-    }:
-        warnings.append(f"Unsupported orchestrator target_workflow: {target}")
-        target = "general_agent_chat"
+    task_plan = _normalize_task_plan(payload, request, warnings)
+    target = task_plan["primary_task"]
 
     planning_mode = payload.get("planning_mode")
     if planning_mode not in {"chapter_to_scene_list", "scene_list_to_beats"}:
@@ -592,6 +607,7 @@ def parse_orchestrator_plan(
         else:
             warnings.append("Planning expand target did not include a supported planning_mode; falling back to Agent Chat.")
             target = "general_agent_chat"
+            task_plan["primary_task"] = target
 
     confidence = payload.get("confidence")
     if not isinstance(confidence, int | float):
@@ -602,6 +618,7 @@ def parse_orchestrator_plan(
         warnings.append("Orchestrator planner confidence was low; falling back to Agent Chat.")
         target = "general_agent_chat"
         planning_mode = None
+        task_plan["primary_task"] = target
 
     if target in {"planning_expand", "planning_reconcile", "continue_current_file"} and not (
         request.current_file and request.active_file_content is not None and request.active_file_hash
@@ -609,11 +626,15 @@ def parse_orchestrator_plan(
         warnings.append("Selected workflow needs an active Markdown file; asking the user for context.")
         target = "clarify_or_unsupported"
         planning_mode = None
+        task_plan["primary_task"] = target
+
+    task_plan = _apply_risk_gate(task_plan, request)
 
     warnings.extend(string_list(payload.get("warnings")))
     summary = str(payload.get("summary") or default_plan_summary(target, planning_mode))
     return {
         "target_workflow": target,
+        "task_plan": task_plan,
         "planning_mode": planning_mode,
         "user_prompt": str(payload.get("user_prompt") or last_user_message(request)),
         "summary": summary,
@@ -622,6 +643,114 @@ def parse_orchestrator_plan(
         "raw": payload,
         "token_usage": token_usage,
     }
+
+
+def _normalize_task_plan(
+    payload: dict,
+    request: AgentChatRequest,
+    warnings: list[str],
+) -> dict[str, Any]:
+    task_plan = payload.get("task_plan")
+    if isinstance(task_plan, dict):
+        primary = task_plan.get("primary_task")
+        if primary not in {
+            "planning_expand", "planning_reconcile", "continue_current_file",
+            "general_agent_chat", "clarify_or_unsupported",
+        }:
+            primary = None
+        risk_level = task_plan.get("risk_level")
+        if risk_level not in {"low", "medium", "high"}:
+            risk_level = "medium"
+        budget = task_plan.get("budget")
+        if not isinstance(budget, dict):
+            budget = _default_budget()
+        required_reviewers = task_plan.get("required_reviewers")
+        if not isinstance(required_reviewers, list):
+            required_reviewers = []
+        write_mode = task_plan.get("write_mode")
+        if write_mode not in {"append", "replace", "none"}:
+            write_mode = "none"
+        subtasks = task_plan.get("subtasks")
+        if not isinstance(subtasks, list):
+            subtasks = []
+        return {
+            "primary_task": primary or _legacy_target(payload, request),
+            "subtasks": subtasks,
+            "risk_level": risk_level,
+            "budget": budget,
+            "required_reviewers": required_reviewers,
+            "write_mode": write_mode,
+        }
+
+    return _task_plan_from_legacy(payload, request)
+
+
+def _task_plan_from_legacy(payload: dict, request: AgentChatRequest) -> dict[str, Any]:
+    target = _legacy_target(payload, request)
+    write_mode = "append" if target == "continue_current_file" else "replace" if target == "planning_reconcile" else "none"
+    return {
+        "primary_task": target,
+        "subtasks": [],
+        "risk_level": "medium",
+        "budget": _default_budget(),
+        "required_reviewers": [],
+        "write_mode": write_mode,
+    }
+
+
+def _legacy_target(payload: dict, request: AgentChatRequest) -> str:
+    target = payload.get("target_workflow")
+    if target in {
+        "planning_expand", "planning_reconcile", "continue_current_file",
+        "general_agent_chat", "clarify_or_unsupported",
+    }:
+        return target
+    return "general_agent_chat"
+
+
+def _default_budget() -> dict[str, int]:
+    return {"max_writer_calls": 3, "max_reviewer_calls": 3, "max_tool_calls": 5}
+
+
+def _apply_risk_gate(task_plan: dict[str, Any], request: AgentChatRequest) -> dict[str, Any]:
+    primary = task_plan.get("primary_task", "general_agent_chat")
+    risk_level = task_plan.get("risk_level", "medium")
+    required = set(task_plan.get("required_reviewers") or [])
+    user_prompt = last_user_message(request)
+
+    if risk_level == "high":
+        required.update({"grounding", "consistency", "patch_safety"})
+
+    if primary == "continue_current_file":
+        required.add("patch_safety")
+        if risk_level == "medium":
+            required.add("grounding")
+
+    if primary == "planning_reconcile":
+        required.add("consistency")
+
+    if _is_worldbuilding_request(user_prompt):
+        required.update({"grounding", "consistency"})
+
+    if _introduces_new_entity(user_prompt):
+        required.add("consistency")
+
+    if risk_level == "low" and primary == "general_agent_chat":
+        required.discard("patch_safety")
+        required.discard("grounding")
+
+    return {
+        **task_plan,
+        "required_reviewers": sorted(required),
+    }
+
+
+def _is_worldbuilding_request(text: str) -> bool:
+    return any(kw in text for kw in ("世界观", "世界设定", "力量体系", "魔法体系", "修炼体系", "势力", "种族"))
+
+
+def _introduces_new_entity(text: str) -> bool:
+    return any(kw in text for kw in ("新人物", "新角色", "新势力", "新设定", "新组织", "新增"))
 
 
 def fallback_orchestrator_plan(
@@ -646,8 +775,17 @@ def fallback_orchestrator_plan(
         request.current_file and request.active_file_content is not None and request.active_file_hash
     ):
         target = "clarify_or_unsupported"
+    write_mode = "append" if target == "continue_current_file" else "replace" if target == "planning_reconcile" else "none"
     return {
         "target_workflow": target,
+        "task_plan": {
+            "primary_task": target,
+            "subtasks": [],
+            "risk_level": "medium",
+            "budget": _default_budget(),
+            "required_reviewers": [],
+            "write_mode": write_mode,
+        },
         "planning_mode": planning_mode,
         "user_prompt": text,
         "summary": default_plan_summary(target, planning_mode),
@@ -731,80 +869,166 @@ async def execute_continue_current_file(state: AgentOrchestratorState) -> dict[s
     plan = state["plan"]
     if not request.current_file or request.active_file_content is None or not request.active_file_hash:
         return {"executor_response": build_clarify_response(state)}
-    prompt = build_continue_current_file_prompt(request, state["retrieval_context"], plan)
+
+    gen_request = _build_continue_generation_request(request, plan)
     try:
-        provider_result = await state["runtime"].provider.generate(
-            prompt,
+        gen_response = await run_continue_writing_graph(
+            gen_request,
+            provider=state["runtime"].provider,
+            retriever=state["runtime"].retriever,
             model=state["runtime"].model,
             max_output_tokens=state["runtime"].max_output_tokens,
-            temperature=0.7,
+            trace_store=state["runtime"].trace_store,
         )
-        generated_text = provider_result.text.strip()
     except Exception as exc:
         return {"error": exc}
 
-    warnings: list[str] = []
-    if not generated_text:
-        warnings.append("Continuation writer returned empty output.")
-    old_text = request.active_file_content
-    separator = "" if old_text.endswith("\n") else "\n"
-    new_text = f"{old_text}{separator}\n{generated_text}\n" if generated_text else old_text
-    action = AgentFileAction(
-        action_id=str(uuid4()),
-        type="modify_file",
-        target_path=request.current_file,
-        summary="追加续写到当前文件末尾",
-        risk="medium",
-        base_content_hash=request.active_file_hash,
-        old_text=old_text,
-        new_text=new_text,
-    )
-    response = AgentChatResponse(
-        status="partial_success" if warnings else "success",
-        conversation_id=request.conversation_id or str(uuid4()),
-        assistant_message="已生成一段续写，并准备追加到当前文件末尾，请确认下方 Edit 操作。",
-        actions=[] if warnings else [action],
-        proposal_suggestions=[],
-        warnings=warnings,
-        trace_id=request.request_id,
-        token_usage=token_usage_from_provider_result(provider_result),
-        retrieval_context=state["retrieval_context"],
-    )
+    agent_response = _generation_response_to_agent_response(request, gen_response)
     return {
-        "executor_response": response,
-        "executor_provider_result": provider_result,
-        "executor_trace_id": None,
+        "executor_response": agent_response,
+        "executor_trace_id": gen_response.trace_id,
+        "executor_trace": state["runtime"].trace_store.get(gen_response.trace_id) if gen_response.trace_id else None,
     }
 
 
-def build_continue_current_file_prompt(
+def _build_continue_generation_request(
     request: AgentChatRequest,
-    retrieval_context: RetrieveContextResponse,
     plan: dict[str, Any],
-) -> list[dict[str, str]]:
-    content = f"""任务：根据作者要求续写当前章节。只输出要追加到文件末尾的正文，不要解释，不要输出 Markdown 代码块。
+) -> GenerationRequest:
+    cursor = _end_of_file_cursor(request.active_file_content or "")
+    user_prompt = plan.get("user_prompt") or last_user_message(request)
+    return GenerationRequest(
+        request_id=f"{request.request_id}-continue",
+        current_file=request.current_file or "",
+        cursor_position=cursor,
+        selection=request.selection,
+        nearby_text=request.nearby_text or (request.active_file_content or "")[-1200:],
+        user_prompt=user_prompt,
+        mode="continue",
+        write_policy=WritePolicy(link_density="light"),
+        base_content_hash=request.active_file_hash or "",
+        max_output_tokens=request.max_output_tokens,
+    )
 
-当前文件：{request.current_file}
 
-作者要求：
-{plan.get("user_prompt") or last_user_message(request) or "(无)"}
+def _end_of_file_cursor(content: str) -> CursorPosition:
+    lines = content.split("\n")
+    last_line = max(0, len(lines) - 1)
+    last_ch = len(lines[-1]) if lines else 0
+    return CursorPosition(line=last_line, ch=last_ch)
 
-当前文件全文：
---- current file
-{request.active_file_content or ""}
---- end current file
 
-RAG / planning context：
-{retrieval_context.packed_context or "(未检索到)"}
+def _generation_response_to_agent_response(
+    request: AgentChatRequest,
+    gen_response: GenerationResponse,
+) -> AgentChatResponse:
+    warnings = list(gen_response.warnings)
+    actions: list[AgentFileAction] = []
+    proposal_suggestions = list(gen_response.proposal_suggestions)
 
-输出要求：
-- 只输出正文。
-- 不要说“以下是续写”。
-- 不要重复当前文件全文。"""
-    return [
-        {"role": "system", "content": "你是网文正文续写器，只输出可直接追加的中文正文。"},
-        {"role": "user", "content": content},
-    ]
+    if gen_response.patch and gen_response.generated_text.strip():
+        actions = _patch_to_agent_actions(
+            gen_response.patch,
+            gen_response.generated_text,
+            request.active_file_content or "",
+            request.active_file_hash or "",
+        )
+    elif gen_response.generated_text.strip():
+        old_text = request.active_file_content or ""
+        separator = "" if old_text.endswith("\n") else "\n"
+        new_text = f"{old_text}{separator}\n{gen_response.generated_text}\n"
+        actions = [
+            AgentFileAction(
+                action_id=str(uuid4()),
+                type="modify_file",
+                target_path=request.current_file or "",
+                summary="追加续写到当前文件末尾",
+                risk="medium",
+                base_content_hash=request.active_file_hash,
+                old_text=old_text,
+                new_text=new_text,
+            )
+        ]
+
+    if gen_response.planning_review:
+        planning_review = gen_response.planning_review
+        if planning_review.status == "fail":
+            if not actions:
+                warnings.append("Planning review failed and no patch actions were generated.")
+            else:
+                warnings.append(
+                    f"Planning review flagged issues: {planning_review.summary}"
+                )
+
+    status: Literal["success", "error", "partial_success"] = gen_response.status
+    if gen_response.planning_review and gen_response.planning_review.status == "fail":
+        status = "partial_success"
+
+    assistant_message = gen_response.summary or "已生成一段续写。"
+    if gen_response.planning_review:
+        assistant_message = f"{assistant_message}\n\n[审阅] {gen_response.planning_review.summary}"
+
+    return AgentChatResponse(
+        status=status,
+        conversation_id=request.conversation_id or request.request_id,
+        assistant_message=assistant_message,
+        actions=actions,
+        proposal_suggestions=proposal_suggestions,
+        warnings=warnings,
+        trace_id=request.request_id,
+        token_usage=gen_response.token_usage,
+        retrieval_context=gen_response.retrieval_context,
+    )
+
+
+def _patch_to_agent_actions(
+    patch,
+    generated_text: str,
+    active_file_content: str,
+    active_file_hash: str,
+) -> list[AgentFileAction]:
+    actions: list[AgentFileAction] = []
+    for op in patch.operations:
+        if op.type == "insert_text":
+            line = op.line or 0
+            ch = op.ch or 0
+            old_text = active_file_content
+            lines = active_file_content.split("\n")
+            if line < len(lines):
+                before = "\n".join(lines[:line])
+                after_line_start = lines[line][:ch] if ch <= len(lines[line]) else ""
+                after_line_end = lines[line][ch:] if ch < len(lines[line]) else ""
+                after = "\n".join([f"{after_line_start}{after_line_end}"] + lines[line + 1 :])
+            else:
+                before = active_file_content
+                after = ""
+            new_text = f"{before}{generated_text}{after}"
+            actions.append(
+                AgentFileAction(
+                    action_id=str(uuid4()),
+                    type="modify_file",
+                    target_path=patch.target_file,
+                    summary=patch.summary,
+                    risk="medium",
+                    base_content_hash=patch.base_content_hash or active_file_hash,
+                    old_text=old_text,
+                    new_text=new_text,
+                )
+            )
+        elif op.type == "replace_range":
+            actions.append(
+                AgentFileAction(
+                    action_id=str(uuid4()),
+                    type="modify_file",
+                    target_path=patch.target_file,
+                    summary=patch.summary,
+                    risk="medium",
+                    base_content_hash=patch.base_content_hash or active_file_hash,
+                    old_text=op.old_text or "",
+                    new_text=generated_text,
+                )
+            )
+    return actions
 
 
 def build_clarify_response(state: AgentOrchestratorState) -> AgentChatResponse:

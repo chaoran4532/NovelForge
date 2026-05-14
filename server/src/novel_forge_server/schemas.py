@@ -484,3 +484,29 @@ class RetrieveContextResponse(BaseModel):
     planning_assets: list[PlanningContextAsset] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     trace_id: str
+
+
+class ConsistencyCheckRequest(BaseModel):
+    request_id: str
+    text: str = Field(min_length=1, max_length=20000)
+    current_file: str | None = None
+    scope: Literal["selection", "paragraph", "chapter"] = "paragraph"
+    max_output_tokens: int | None = None
+
+
+class ConsistencyConflict(BaseModel):
+    severity: Literal["critical", "warning", "info"] = "warning"
+    claim: str
+    conflict_type: Literal["fact_contradiction", "timeline_issue", "entity_inconsistency", "planning_deviation", "other"]
+    description: str = ""
+    evidence_refs: list[str] = Field(default_factory=list)
+
+
+class ConsistencyCheckResponse(BaseModel):
+    status: ResponseStatus
+    conflicts: list[ConsistencyConflict] = Field(default_factory=list)
+    proposal_suggestions: list[ProposalSuggestion] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    trace_id: str
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
+    retrieval_context: RetrieveContextResponse | None = None
