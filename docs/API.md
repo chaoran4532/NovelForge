@@ -27,6 +27,8 @@ http://127.0.0.1:8765
 NovelForge: Open Agent Chat
 ```
 
+插件聊天主流程只调用这个接口。后端内部先进入 LangGraph `AgentOrchestratorGraph`，由 planner 判断用户文本目标，再受控调用 planning expand、planning reconcile、continue current file、普通 Agent Chat 或澄清降级子流程。`/expand scenes`、`/expand beats`、`/reconcile` 这类 slash 文本也会作为普通消息发送到本接口，由后端识别。
+
 ### 请求
 
 ```json
@@ -113,13 +115,13 @@ NovelForge: Open Agent Chat
 }
 ```
 
-Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新事实、新关系和高风险规划变更。合法 suggestions 会自动写入 `/proposals/list` 可见的待确认 proposal。
+Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新事实、新关系和高风险规划变更。合法 suggestions 会自动写入 `/proposals/list` 可见的待确认 proposal。若用户请求“继续写当前章节”，Orchestrator 会基于当前文件全文和检索上下文生成追加到文件末尾的 `modify_file` action；缺少当前文件时返回澄清消息，不生成写入 action。
 
-`trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 request、RAG 检索、prompt、模型原始输出、action 解析结果和错误信息。
+`trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 Orchestrator request、planner、selected workflow、RAG 检索、executor result、最终 response 和错误信息。
 
 ## `POST /agent/route`
 
-轻量 Request Planner。Agent Chat 在没有匹配 slash 命令时会先调用该接口，让模型判断自然语言是否应进入规划 workflow；slash 命令 `/expand scenes`、`/expand beats`、`/reconcile` 仍由插件确定性直达对应接口。
+兼容和调试用轻量 Request Planner。插件聊天主流程不再主动调用该接口；自然语言和 slash 文本都会直接发送到 `/agent/chat`，由 `AgentOrchestratorGraph` 内部完成路由。该接口仍保留给旧调用方、调试面板和测试使用，服务端内部由 LangGraph `AgentRouterGraph` 编排，响应 schema 保持不变。
 
 请求体与 `/agent/chat` 相同，通常使用独立 `request_id`，例如 `原请求-route`。
 
@@ -148,14 +150,14 @@ Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新�
 - `agent_chat`：继续走普通 `/agent/chat`。
 - `planning_expand`：转发到 `/planning/expand`，必须带 `planning_mode`。
 - `planning_reconcile`：转发到 `/planning/reconcile`。
-- `unsupported`：当前最小 workflow 不支持，插件会降级到 `/agent/chat`。
+- `unsupported`：当前最小 workflow 不支持，调用方可降级到 `/agent/chat`。
 
 `planning_mode` 可选：
 
 - `chapter_to_scene_list`
 - `scene_list_to_beats`
 
-路由器低置信、非法 JSON 或请求失败时，插件会降级为普通 Agent Chat，不阻断用户请求。开发模式会展示 route trace；如果随后进入 planning workflow，也会展示最终 workflow trace。
+路由器低置信、非法 JSON 或请求失败时，调用方应降级为普通 Agent Chat，不阻断用户请求。直接调试该接口时，route trace 会包含 `runner.engine=langgraph`、graph 名称、prompt、provider result 和 response。
 
 ### Action 类型
 
@@ -639,7 +641,7 @@ Trace 会保存 `runner.engine=langgraph`、request、request planner、retrieva
 
 ## `POST /planning/expand`
 
-规划扩展 workflow。Agent Chat 支持 slash 命令：
+规划扩展 workflow。服务端内部由 LangGraph `PlanningWorkflowGraph` 编排，Agent Chat 支持 slash 命令：
 
 ```text
 /expand scenes
@@ -694,11 +696,11 @@ Trace 会保存 `runner.engine=langgraph`、request、request planner、retrieva
 }
 ```
 
-后端只返回待授权 actions，不直接写 vault。模型非法 JSON 时返回 `partial_success`，`actions=[]`。
+后端只返回待授权 actions，不直接写 vault。模型非法 JSON 时返回 `partial_success`，`actions=[]`。Trace 会保存 LangGraph runner、retrieval context、prompt、provider result 和 response。
 
 ## `POST /planning/reconcile`
 
-规划 reconcile workflow。Agent Chat 支持 slash 命令：
+规划 reconcile workflow。服务端内部由 LangGraph `PlanningWorkflowGraph` 编排，Agent Chat 支持 slash 命令：
 
 ```text
 /reconcile
@@ -812,6 +814,8 @@ NovelForge: Rewrite Selection
 
 返回单操作 patch，插件在用户授权后只替换选区，并校验 `base_content_hash` 与选区文本。
 
+服务端内部由 LangGraph `RewriteGraph` 编排，响应仍使用 `GenerationResponse` / `Patch`。Trace 会保存 LangGraph runner、prompt、provider result、patch builder 和 response。
+
 ### `/generate` 与 `/rewrite` 请求示例
 
 ```json
@@ -843,4 +847,4 @@ NovelForge: Rewrite Selection
 }
 ```
 
-返回服务器保存的 JSON trace。该接口也服务于 Obsidian 插件的开发模式 trace viewer，用于在 `/agent/chat` 完成后展示后端 agent 中间过程。开发模式只读取已保存 trace，不改变现有后端 API schema，也不是实时流式事件接口。
+返回服务器保存的 JSON trace。该接口也服务于 Obsidian 插件的开发模式 trace viewer，用于在 `/agent/chat` 完成后展示后端 agent 中间过程。LangGraph workflow trace 会包含 `runner.engine=langgraph`、graph 名称和 stages，同时保留 request、retrieval context、prompt、provider result、response 等 viewer 可读字段。开发模式只读取已保存 trace，不改变现有后端 API schema，也不是实时流式事件接口。

@@ -1785,6 +1785,81 @@ Workflow
 
 ---
 
+### 11.4.1 LangGraph 实施规格
+
+LangGraph 作为后端内部编排层，不改变插件和 API 的授权模型。所有 graph 节点只返回 state diff；后端仍不直接写 Obsidian vault，文件变更必须以 patch、`AgentFileAction` 或 proposal 形式返回。
+
+公共 runtime：
+
+```text
+WorkflowRuntime
+→ provider
+→ retriever
+→ model
+→ max_output_tokens
+→ trace_store
+```
+
+公共 state 字段约定：
+
+```text
+request
+runtime
+request_plan / route
+retrieval_request / retrieval_context
+prompt / provider_result / parsed_output
+actions / patch / review / proposal_suggestions
+warnings / token_usage / response / error
+```
+
+统一 trace 约定：
+
+```json
+{
+  "runner": {
+    "engine": "langgraph",
+    "graph": "GraphName"
+  },
+  "stages": ["..."],
+  "request": {},
+  "retrieval_context": {},
+  "prompt": [],
+  "provider_result": {},
+  "response": {}
+}
+```
+
+当前已迁移的内部 graph：
+
+```text
+AgentOrchestratorGraph
+ContinueWritingGraph
+PlanningWorkflowGraph
+AgentRouterGraph
+AgentChatGraph
+RewriteGraph
+```
+
+其中 `AgentOrchestratorGraph` 是 `/agent/chat` 的单一对话主入口，负责 request intake、planner、retrieval、受控子图执行、response builder 和 trace；`PlanningWorkflowGraph` 承载现有 `/planning/expand` 和 `/planning/reconcile`，并可被 Orchestrator 内部调用；`AgentRouterGraph` 保持 `/agent/route` 兼容和调试用途；`AgentChatGraph` 作为普通聊天子图保持 `AgentChatResponse` 兼容；`RewriteGraph` 保持 `/rewrite` patch 行为兼容。
+
+后续完整规划子图仍按同一规范扩展：
+
+```text
+ProjectInitGraph
+WorldbuildingGraph
+SeriesOutlineGraph
+VolumeOutlineGraph
+CharacterArcGraph
+PlotlineGraph
+ChapterGoalGraph
+ScenePlanningGraph
+BeatPlanningGraph
+ConsistencyCheckGraph
+FreeAgentGraph
+```
+
+---
+
 ### 11.5 子流程
 
 #### 11.5.1 ChatGraph
@@ -2900,7 +2975,7 @@ trace 记录请求、检索证据、writer prompt、reviewer 结果和 patch
 缺少章节目标、场景或 beat 时不阻断写作，只在 warnings 和 trace 中记录规划约束缺口。
 ```
 
-当前状态：已跑通，并已作为第一条 LangGraph 接入链路。`/generate` 在 `mode == "continue"` 时进入 LangGraph `StateGraph` 版 ContinueWritingGraph；`/rewrite` 仍走原 `build_messages -> provider -> build_patch` 流程。续写 graph 固定执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Patch Builder、Planning Reviewer、Response Builder、Trace Payload。Writer prompt 已注入 Hybrid RAG 的 `packed_context`、planning assets、top hits、当前文件、光标附近正文和用户 prompt，并移除了“当前版本没有完整 RAG”的旧描述。当前 LangGraph 只覆盖 ContinueWritingGraph，完整 Project / World / Series / Volume / Arc / Plotline 规划子图仍留到 Phase 10 后续增强。
+当前状态：已跑通，并已作为第一条 LangGraph 接入链路。`/generate` 在 `mode == "continue"` 时进入 LangGraph `StateGraph` 版 ContinueWritingGraph；`/rewrite` 已迁移到 LangGraph `RewriteGraph`，保持原 patch 行为。续写 graph 固定执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Patch Builder、Planning Reviewer、Response Builder、Trace Payload。Writer prompt 已注入 Hybrid RAG 的 `packed_context`、planning assets、top hits、当前文件、光标附近正文和用户 prompt，并移除了“当前版本没有完整 RAG”的旧描述。
 
 Planning Reviewer 先运行确定性检查，包括空输出、Markdown 代码块泄漏、解释性前后缀、双链密度、缺失 chapter_goal / scene_beat 规划资产、patch 目标和插入位置异常；随后使用同一个 generation model 做轻量 JSON reviewer，返回 `pass | warning | fail`、summary、warnings 和 evidence refs。`pass` 与 `warning` 返回可自动应用的 insert patch，warning 会透出到 response；`fail` 或 reviewer JSON 不可解析时返回 `partial_success`，保留 patch 预览但设置 `patch.auto_apply=false`。
 
@@ -2959,7 +3034,7 @@ PlanReconcileGraph
 规划偏离 warning / proposal
 ```
 
-当前状态：已完成最小闭环。后端新增 LLM 驱动的 `/planning/expand` 与 `/planning/reconcile`，复用 Hybrid RAG 检索当前规划上下文，返回待授权 `AgentFileAction` 和 `ProposalSuggestion`，不直接写 vault。`/planning/expand` 当前覆盖 `chapter_to_scene_list` 与 `scene_list_to_beats`；`/planning/reconcile` 当前覆盖 draft 与 chapter_goal / scene_list / scene_beat 的反向对比。Obsidian Agent Chat 通过 `/expand scenes`、`/expand beats`、`/reconcile` slash 命令触发，并复用现有工具卡片授权流程。后续补充的 `/agent/route` 已落地 Request Planner 最小切片：没有 slash 命令时，用 LLM 判断自然语言是否应进入 planning expand / reconcile，低置信或失败则降级到普通 Agent Chat。该切片不是完整 LangGraph；完整 Project / World / Series / Volume / Arc / Plotline 图留到后续阶段。
+当前状态：已完成最小闭环，并已迁移到 LangGraph `PlanningWorkflowGraph`。后端 LLM 驱动的 `/planning/expand` 与 `/planning/reconcile` 复用 Hybrid RAG 检索当前规划上下文，返回待授权 `AgentFileAction` 和 `ProposalSuggestion`，不直接写 vault。`/planning/expand` 当前覆盖 `chapter_to_scene_list` 与 `scene_list_to_beats`；`/planning/reconcile` 当前覆盖 draft 与 chapter_goal / scene_list / scene_beat 的反向对比。Obsidian Agent Chat 现在统一调用 `/agent/chat`，由 LangGraph `AgentOrchestratorGraph` 识别 `/expand scenes`、`/expand beats`、`/reconcile` 等 slash 文本或自然语言请求，再内部调用 planning expand / reconcile、continue current file 或普通 Agent Chat 子图，并复用现有工具卡片授权流程。`/agent/route` 已迁移到 LangGraph `AgentRouterGraph`，但只作为兼容和调试接口保留。完整 Project / World / Series / Volume / Arc / Plotline 独立规划子图仍留到后续阶段。
 
 ---
 

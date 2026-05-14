@@ -4,13 +4,14 @@
 
 ## 当前结论
 
-架构文档中的步骤 11：
+架构文档中的步骤 11 与 LangGraph Foundation 迁移：
 
 ```text
 Proposal 机制：新实体、新事实、新关系先进入待确认
+LangGraph Foundation：统一内部 runtime，并迁移 Agent Orchestrator、planning、agent route/chat、rewrite 编排
 ```
 
-当前已经完成 Proposal 机制最小闭环。
+当前已经完成 Proposal 机制最小闭环，并把 `/agent/chat` 改为单一对话主入口。插件聊天主流程只把用户文本发给 `/agent/chat`；后端 `AgentOrchestratorGraph` 负责识别目的、生成简短计划，并受控调用规划、续写或普通聊天子图。旧 `/agent/route`、`/planning/expand`、`/planning/reconcile` 接口继续保留兼容和调试能力。
 
 已落地内容：
 
@@ -25,11 +26,13 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - `/search_fts`：按关键词执行 SQLite FTS5/BM25 检索，返回 chunk、路径、行号、snippet、score 和 matched entities。
 - `/search_vector`：按语义执行 ChromaDB 向量检索，返回 chunk、路径、行号、distance、score、metadata 和 matched entities。
 - `/retrieve/context`：Hybrid RAG 调试接口，组合 Planning Asset、graph、FTS5/BM25 和 ChromaDB 向量召回，返回 packed context、hits、sections、planning assets 和 warnings。
-- `/agent/route`：轻量 Request Planner，在没有 slash 命令时用大模型判断自然语言是否应进入规划 workflow。
-- `/agent/chat`：每轮自动注入 Hybrid RAG packed context，并在 trace 中保存 retrieval context 和 prompt。
-- `/planning/expand`：LLM 驱动的规划扩展 workflow，支持 `chapter_to_scene_list` 和 `scene_list_to_beats`，返回待授权 `AgentFileAction`。
-- `/planning/reconcile`：LLM 驱动的规划 reconcile workflow，对比正文与上游规划，返回规划文件 action 或 `planning_deviation` suggestion。
+- `/agent/chat`：LangGraph `AgentOrchestratorGraph` 版单一对话入口，内部路由到 planning expand、planning reconcile、continue current file、普通 Agent Chat 或澄清降级。
+- `/agent/route`：LangGraph `AgentRouterGraph` 版轻量 Request Planner，保留为兼容和调试接口。
+- `AgentChatGraph`：作为 Orchestrator 的普通聊天子图，每轮自动注入 Hybrid RAG packed context，并在 trace 中保存 retrieval context 和 prompt。
+- `/planning/expand`：LangGraph `PlanningWorkflowGraph` 版规划扩展 workflow，支持 `chapter_to_scene_list` 和 `scene_list_to_beats`，返回待授权 `AgentFileAction`。
+- `/planning/reconcile`：LangGraph `PlanningWorkflowGraph` 版规划 reconcile workflow，对比正文与上游规划，返回规划文件 action 或 `planning_deviation` suggestion。
 - `/generate mode=continue`：已接入 LangGraph 版 ContinueWritingGraph，执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
+- `/rewrite`：已接入 LangGraph `RewriteGraph`，保持原 `GenerationResponse` 与 patch 行为。
 - Planning Constraints：从 Hybrid RAG 的 planning assets 和 top hits 中提取章节目标、场景列表、scene beat 等结构化约束，并单独注入 Writer / Planning Reviewer prompt。
 - Planning Reviewer：确定性检查 + 同模型轻量 JSON reviewer；`warning` 保持 `patch.auto_apply=true`，`fail` 或非法 JSON 返回 `partial_success` 且 `patch.auto_apply=false`。
 - `proposal_suggestions`：已可持久化到 SQLite `proposals` 表，支持 `planning_deviation`、`planning_asset_update`、`new_entity`、`new_alias`、`new_fact`、`new_relation`。
@@ -37,8 +40,7 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - 中文关键词：同步时生成 2/3 字 n-gram 增强 token，可命中 `秘火`、`玄铁令` 等连续中文短词。
 - 插件命令：`NovelForge: Sync SQLite Index`。
 - Chat 面板工具栏入口：数据库按钮。
-- Agent Chat slash 命令：`/expand scenes`、`/expand beats`、`/reconcile` 复用规划 workflow，并用现有工具卡片授权写入。
-- Agent Chat 自然语言规划路由：保留 slash 命令优先级，同时支持“把当前章节目标拆成场景”“根据正文反向同步规划”等自然语言触发规划 workflow。
+- Agent Chat 统一入口：插件不再前端分流 slash / route；`/expand scenes`、`/expand beats`、`/reconcile` 和自然语言规划请求都交给后端 Orchestrator 识别。
 - Proposal 面板：插件新增 `NovelForge Proposals` view，可刷新 pending proposals、授权执行 accept actions、接受或拒绝。
 - 插件 dirty 队列：监听 create/modify/delete/rename 和 metadata cache changed。
 - 项目初始化和 Agent 工具写入成功后，相关 Markdown 文件会进入 dirty 队列。
@@ -50,13 +52,13 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - `plugin/`：Obsidian 插件入口、设置页、状态栏、Agent Chat 视图、用户模式 / 开发模式切换和自然语言规划路由。
 - `server/`：FastAPI 本地服务，使用 OpenAI-compatible provider。
 - `/health`：服务健康检查。
-- `/agent/chat`：Agent Chat 主入口，返回回复、actions、warnings、trace。
-- `/agent/route`：轻量 Request Planner，返回 `agent_chat` / `planning_expand` / `planning_reconcile` / `unsupported`。
+- `/agent/chat`：Agent Chat 主入口，进入 `AgentOrchestratorGraph`，返回回复、actions、warnings、trace。
+- `/agent/route`：兼容和调试用轻量 Request Planner，返回 `agent_chat` / `planning_expand` / `planning_reconcile` / `unsupported`。
 - `/proposals/list`、`/proposals/accept`、`/proposals/reject`：Proposal 管理接口。
 - `/generate`：continue 路径已接入 ContinueWritingGraph，返回 insert patch、retrieval_context、planning_review 和 trace。
 - `/planning/expand`：规划扩展 workflow。
 - `/planning/reconcile`：规划 reconcile workflow。
-- `/rewrite`：保留旧版选区改写命令。
+- `/rewrite`：LangGraph `RewriteGraph` 版选区改写命令。
 - `/trace/get`：读取 JSON trace。
 - `/sync/plan`、`/sync/apply`：SQLite 基础索引同步。
 - `/retrieve/planning-context`：规划资产上游上下文检索。
@@ -66,9 +68,13 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - `NovelForge Proposals`：Obsidian 待确认 proposal 面板。
 - Agent Chat 上下文：当前文件、选区、附近正文、vault 文件列表、显式 `@file` 文件全文。
 - Continue Writing Graph：使用 LangGraph `StateGraph` 编排 Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder、Trace Payload。
+- Planning Workflow Graph：使用 LangGraph `StateGraph` 编排 Request Planner、Retrieve Context、Prompt Builder、Provider、Response Parser、Trace Payload。
+- Agent Orchestrator Graph：使用 LangGraph `StateGraph` 编排 request intake、planner、RAG 检索、受控子图执行、response builder 和 trace。
+- Agent Router / Chat Graph：使用 LangGraph `StateGraph` 编排兼容 route 判断，以及普通聊天子图的 RAG 检索、prompt、provider、response parser 和 trace。
+- Rewrite Graph：使用 LangGraph `StateGraph` 编排 prompt、provider、patch builder、response builder 和 trace。
 - 写入授权：`Write`、`Edit`、`CreateFolder`、`Delete` 工具卡片。
 - Agent Chat 开发模式：基于 `/trace/get` 展示请求完成后的 request、retrieval context、prompt、provider result、response 和 raw trace JSON。
-- Agent Chat route trace：自然语言触发规划 workflow 时，开发模式同时展示 route trace 和最终 workflow trace。
+- Agent Chat workflow trace：开发模式展示 `AgentOrchestratorGraph` 主 trace；其中包含 planner、selected workflow、retrieval context、executor result 和 final response。
 - 项目初始化：Markdown 规划骨架和模板。
 - SQLite 基础索引：files、chunks、wikilink entities、mentions、frontmatter planning_assets、wikilink-driven planning_edges、chunks_fts、proposals。
 - ChromaDB 向量索引：chunk documents、OpenAI-compatible embeddings、SQLite metadata 绑定。
@@ -121,7 +127,7 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 
 | 架构目标 | 当前状态 |
 | --- | --- |
-| `/generate continue` 接入 ContinueWritingGraph | 已实现，使用 LangGraph `StateGraph` 执行；`/rewrite` 不变 |
+| `/generate continue` 接入 ContinueWritingGraph | 已实现，使用 LangGraph `StateGraph` 执行 |
 | Writer prompt 注入 RAG / planning context | 已实现，包含 packed context、planning constraints、planning assets、top hits、当前文件和附近正文 |
 | Planning Reviewer | 已实现，确定性检查 + 同模型 JSON reviewer |
 | `pass` / `warning` / `fail` 行为 | 已实现，fail 或非法 JSON 返回 `partial_success` 且禁用 auto apply |
@@ -144,9 +150,10 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 | --- | --- |
 | `/planning/expand` | 已实现最小闭环，支持章节目标拆场景列表、场景列表拆 scene beat |
 | `/planning/reconcile` | 已实现最小闭环，支持正文与规划对比后返回规划 action 或 `planning_deviation` suggestion |
+| PlanningWorkflowGraph | 已实现，`/planning/expand` 与 `/planning/reconcile` 内部迁移到 LangGraph `StateGraph` |
 | 规划资产 Markdown patch/action | 已实现，返回 `AgentFileAction`，由插件授权后写入 |
-| Agent Chat 触发规划 workflow | 已实现 slash 命令 `/expand scenes`、`/expand beats`、`/reconcile` |
-| trace 可审计 | 已实现，记录 request、retrieval context、prompt、provider result 和 response |
+| Agent Chat 触发规划 workflow | 已实现，插件统一调用 `/agent/chat`，由 `AgentOrchestratorGraph` 识别 slash 文本或自然语言并调用规划子图 |
+| trace 可审计 | 已实现，记录 LangGraph runner、request、retrieval context、prompt、provider result 和 response |
 | Obsidian_test 覆盖 | 已实现，测试同步样例库后调用 `/planning/reconcile` 并断言规划 action 与 trace |
 
 ## 步骤 11 验收对照
@@ -161,16 +168,19 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 | Obsidian proposal 面板 | 已实现最小视图，可刷新 pending、授权执行 accept actions、接受或拒绝 |
 | Obsidian_test 覆盖 | 已实现，Phase 11 样例验证新实体 proposal 来自样例库上下文并生成 accept action |
 
-## 自然语言规划层路由验收对照
+## 单一对话入口 Orchestrator 验收对照
 
 | 架构目标 | 当前状态 |
 | --- | --- |
-| Request Planner 最小切片 | 已实现 `/agent/route`，用 LLM 输出受控 route JSON |
-| 保留命令驱动 | 已实现，slash 命令仍优先直达 planning workflow |
+| 单一聊天主入口 | 已实现，插件聊天主流程只调用 `/agent/chat` |
+| AgentOrchestratorGraph | 已实现，`/agent/chat` 内部进入 LangGraph `StateGraph` |
+| 受控 Planner | 已实现，用 LLM 输出 `target_workflow`、`planning_mode`、`user_prompt`、`summary`、`confidence`、`warnings` |
+| 子图路由 | 已实现 `planning_expand`、`planning_reconcile`、`continue_current_file`、`general_agent_chat`、`clarify_or_unsupported` |
+| slash 文本兼容 | 已实现，`/expand scenes`、`/expand beats`、`/reconcile` 作为普通文本由后端识别 |
 | 自然语言触发规划 | 已实现，可路由到 `chapter_to_scene_list`、`scene_list_to_beats` 和 `planning_reconcile` |
-| 安全降级 | 已实现，低置信、非法 JSON 或 route 请求失败时降级到 `/agent/chat` |
-| trace 可审计 | 已实现，route trace 和最终 workflow trace 可在开发模式查看 |
-| Obsidian_test 覆盖 | 已实现，用 Phase 10 样例上下文验证自然语言 route |
+| 安全降级 | 已实现，低置信、非法 JSON 或缺少当前文件时降级到普通聊天或澄清消息 |
+| trace 可审计 | 已实现，Orchestrator trace 保存 planner、selected workflow、retrieval context、executor result 和 final response |
+| 兼容接口 | 已保留 `/agent/route`、`/planning/expand`、`/planning/reconcile` 用于调试、测试和旧调用方 |
 
 ## 当前限制
 
@@ -184,10 +194,10 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 - 正文 chunk 与章节目标 / beat 的关联仍需要最低限度 `nf_type: draft_chunk`；完全普通正文的自动定位留到后续 Agent/RAG 阶段。
 - 暂无完整 GraphRAG。
 - `/agent/chat` 仍是一次性 HTTP JSON 响应，不是真流式。
-- Agent Chat 开发模式不是实时流式执行视图，只显示请求完成后保存的 route / workflow trace。
+- Agent Chat 开发模式不是实时流式执行视图，只显示请求完成后保存的 Orchestrator workflow trace；兼容 `/agent/route` 的 trace 仅在直接调用该接口时出现。
 - Agent JSON 仍依赖模型遵守协议；当前通过较高输出预算降低截断风险。
 - Agent Chat 的 diff 是轻量预览，不是完整三路 merge。
-- LangGraph 当前只接入 `/generate continue` 的 ContinueWritingGraph；planning workflow、Agent Chat 和后续完整 Project / World / Series / Volume / Arc / Plotline 子图仍未迁移。
+- LangGraph 当前已接入 AgentOrchestratorGraph、ContinueWritingGraph、PlanningWorkflowGraph、AgentRouterGraph、AgentChatGraph 和 RewriteGraph；后续完整 Project / World / Series / Volume / Arc / Plotline 独立子图仍未实现。
 - Planning Reviewer 是轻量审阅，不等同完整 Consistency Reviewer。
 - 缺少章节目标 / 场景 / beat 时不阻断续写，只返回 warnings 并进入 trace。
 - Proposal 机制已实现最小闭环，但“编辑后接受”“合并到已有实体”和复杂冲突合并 UI 尚未实现。
@@ -198,7 +208,7 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 
 1. Auto Linker、facts 时间线和完整 Consistency Reviewer。
 2. Proposal 机制增强：编辑后接受、合并到已有实体、冲突合并 UI。
-3. 规划 workflow 扩展到 Project / World / Series / Volume / Arc / Plotline。
+3. 规划 workflow 扩展到 Project / World / Series / Volume / Arc / Plotline 独立 LangGraph 子图。
 
 ## 验证记录
 
@@ -211,5 +221,5 @@ cd plugin && npm run build
 
 结果：
 
-- 后端测试：`61 passed, 1 skipped`。
+- 后端测试：`64 passed, 1 skipped`。
 - 插件构建：TypeScript 检查和 esbuild production build 成功。

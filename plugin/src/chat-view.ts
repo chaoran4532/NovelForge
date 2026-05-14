@@ -14,11 +14,8 @@ import {
   AgentChatResponse,
   AgentContextFile,
   AgentKnownContextFile,
-  AgentRouteResponse,
   ChatMessage,
   NovelForgeUiMode,
-  PlanningExpandMode,
-  PlanningWorkflowResponse,
   RetrieveContextResponse,
   TraceLoadState,
   TracePayload,
@@ -61,7 +58,6 @@ type NovelForgeStreamChunk =
   | { type: "notice"; content: string; level: "info" | "warning" }
   | { type: "usage"; usage: TokenUsage }
   | { type: "retrieval"; retrievalContext: RetrieveContextResponse | null }
-  | { type: "route_trace"; traceId: string | null }
   | { type: "trace"; traceId: string | null }
   | { type: "done" };
 
@@ -69,10 +65,6 @@ interface ActionRenderState {
   status: "rejected" | "applying" | "applied" | "failed";
   message: string;
 }
-
-type PlanningSlashCommand =
-  | { endpoint: "/planning/expand"; mode: PlanningExpandMode; userPrompt: string }
-  | { endpoint: "/planning/reconcile"; userPrompt: string };
 
 export class NovelForgeChatView extends ItemView {
   private messages: ViewChatMessage[] = [];
@@ -378,85 +370,6 @@ export class NovelForgeChatView extends ItemView {
 
   private async *queryNovelForge(request: Record<string, any>): AsyncGenerator<NovelForgeStreamChunk> {
     const api = new NovelForgeApi(this.plugin.settings);
-    const slashCommand = parsePlanningSlashCommand(lastRequestUserMessage(request));
-    if (slashCommand) {
-      if (!request.current_file || !request.active_file_content || !request.active_file_hash) {
-        yield { type: "notice", level: "warning", content: "Planning workflow needs an active Markdown file." };
-        yield { type: "text", content: "请先打开一个 Markdown 文件，再运行规划命令。" };
-        yield { type: "done" };
-        return;
-      }
-      const planningResponse = await this.queryPlanningWorkflow(api, request, slashCommand);
-      if (planningResponse.assistant_message) {
-        yield { type: "text", content: planningResponse.assistant_message };
-      }
-      if (planningResponse.warnings.length > 0) {
-        yield { type: "notice", level: "warning", content: planningResponse.warnings.join("; ") };
-      }
-      if (planningResponse.proposal_suggestions.length > 0) {
-        yield {
-          type: "notice",
-          level: "info",
-          content: planningResponse.proposal_suggestions.map((item) => item.summary).join("; "),
-        };
-      }
-      if (planningResponse.actions.length > 0) {
-        yield { type: "tool_calls", toolCalls: planningResponse.actions.map(actionToToolCall) };
-      }
-      yield { type: "retrieval", retrievalContext: planningResponse.retrieval_context ?? null };
-      yield { type: "usage", usage: planningResponse.token_usage };
-      yield { type: "trace", traceId: planningResponse.trace_id };
-      yield { type: "done" };
-      return;
-    }
-
-    let routedPlanningCommand: PlanningSlashCommand | null = null;
-    try {
-      const routeRequest = { ...request, request_id: `${request.request_id}-route` };
-      const routeResponse = await api.postJson("/agent/route", routeRequest) as AgentRouteResponse;
-      yield { type: "route_trace", traceId: routeResponse.trace_id };
-      if (routeResponse.warnings.length > 0) {
-        yield { type: "notice", level: "warning", content: routeResponse.warnings.join("; ") };
-      }
-      routedPlanningCommand = planningCommandFromRoute(routeResponse);
-    } catch (error) {
-      yield {
-        type: "notice",
-        level: "warning",
-        content: `Route planner unavailable; falling back to Agent Chat. ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-    if (routedPlanningCommand) {
-      if (!request.current_file || !request.active_file_content || !request.active_file_hash) {
-        yield { type: "notice", level: "warning", content: "Planning workflow needs an active Markdown file." };
-        yield { type: "text", content: "请先打开一个 Markdown 文件，再运行规划请求。" };
-        yield { type: "done" };
-        return;
-      }
-      const planningResponse = await this.queryPlanningWorkflow(api, request, routedPlanningCommand);
-      if (planningResponse.assistant_message) {
-        yield { type: "text", content: planningResponse.assistant_message };
-      }
-      if (planningResponse.warnings.length > 0) {
-        yield { type: "notice", level: "warning", content: planningResponse.warnings.join("; ") };
-      }
-      if (planningResponse.proposal_suggestions.length > 0) {
-        yield {
-          type: "notice",
-          level: "info",
-          content: planningResponse.proposal_suggestions.map((item) => item.summary).join("; "),
-        };
-      }
-      if (planningResponse.actions.length > 0) {
-        yield { type: "tool_calls", toolCalls: planningResponse.actions.map(actionToToolCall) };
-      }
-      yield { type: "retrieval", retrievalContext: planningResponse.retrieval_context ?? null };
-      yield { type: "usage", usage: planningResponse.token_usage };
-      yield { type: "trace", traceId: planningResponse.trace_id };
-      yield { type: "done" };
-      return;
-    }
-
     const response = await api.postJson("/agent/chat", request) as AgentChatResponse;
     this.conversationId = response.conversation_id;
 
@@ -496,8 +409,6 @@ export class NovelForgeChatView extends ItemView {
       message.tokenUsage = chunk.usage;
     } else if (chunk.type === "retrieval") {
       message.retrievalContext = chunk.retrievalContext;
-    } else if (chunk.type === "route_trace") {
-      message.routeTraceId = chunk.traceId;
     } else if (chunk.type === "trace") {
       message.traceId = chunk.traceId;
     }
@@ -559,33 +470,6 @@ export class NovelForgeChatView extends ItemView {
       vault_files: this.app.vault.getFiles().map((vaultFile) => vaultFile.path),
       max_output_tokens: Math.max(this.plugin.settings.maxOutputTokens, 6000),
     };
-  }
-
-  private async queryPlanningWorkflow(
-    api: NovelForgeApi,
-    request: Record<string, any>,
-    slashCommand: PlanningSlashCommand
-  ): Promise<PlanningWorkflowResponse> {
-    const common = {
-      request_id: request.request_id,
-      current_file: request.current_file,
-      current_file_content: request.active_file_content,
-      current_file_hash: request.active_file_hash,
-      user_prompt: slashCommand.userPrompt,
-      nearby_text: request.nearby_text ?? "",
-      vault_files: request.vault_files ?? [],
-      max_output_tokens: request.max_output_tokens,
-    };
-    if (slashCommand.endpoint === "/planning/expand") {
-      return api.postJson("/planning/expand", {
-        ...common,
-        mode: slashCommand.mode,
-      }) as Promise<PlanningWorkflowResponse>;
-    }
-    return api.postJson("/planning/reconcile", {
-      ...common,
-      selection: request.selection ?? "",
-    }) as Promise<PlanningWorkflowResponse>;
   }
 
   private async readActiveFileContent(file: TFile | null, editor: Editor | undefined): Promise<string> {
@@ -1316,54 +1200,6 @@ function parseAtMentions(text: string): string[] {
     }
   }
   return Array.from(new Set(mentions));
-}
-
-function lastRequestUserMessage(request: Record<string, any>): string {
-  const messages = Array.isArray(request.messages) ? request.messages : [];
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message?.role === "user") {
-      return String(message.content ?? "");
-    }
-  }
-  return "";
-}
-
-function parsePlanningSlashCommand(text: string): PlanningSlashCommand | null {
-  const trimmed = text.trim();
-  const expandMatch = trimmed.match(/^\/expand\s+(scenes|beats)\b\s*(.*)$/i);
-  if (expandMatch) {
-    return {
-      endpoint: "/planning/expand",
-      mode: expandMatch[1].toLowerCase() === "scenes" ? "chapter_to_scene_list" : "scene_list_to_beats",
-      userPrompt: expandMatch[2]?.trim() ?? "",
-    };
-  }
-  const reconcileMatch = trimmed.match(/^\/reconcile\b\s*(.*)$/i);
-  if (reconcileMatch) {
-    return {
-      endpoint: "/planning/reconcile",
-      userPrompt: reconcileMatch[1]?.trim() ?? "",
-    };
-  }
-  return null;
-}
-
-function planningCommandFromRoute(response: AgentRouteResponse): PlanningSlashCommand | null {
-  if (response.route === "planning_expand" && response.planning_mode) {
-    return {
-      endpoint: "/planning/expand",
-      mode: response.planning_mode,
-      userPrompt: response.user_prompt ?? "",
-    };
-  }
-  if (response.route === "planning_reconcile") {
-    return {
-      endpoint: "/planning/reconcile",
-      userPrompt: response.user_prompt ?? "",
-    };
-  }
-  return null;
 }
 
 function getMentionTrigger(text: string, cursor: number): Omit<MentionSuggestState, "items" | "selectedIndex"> | null {

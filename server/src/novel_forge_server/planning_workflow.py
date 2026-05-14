@@ -1,8 +1,10 @@
 import json
 from pathlib import PurePosixPath
 from typing import Any
+from typing import TypedDict
 from uuid import uuid4
 
+from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from .providers.base import GenerationProvider, ProviderResult
@@ -18,6 +20,8 @@ from .schemas import (
     TokenUsage,
 )
 from .trace_store import TraceStore
+from .workflows.runtime import error_payload, route_on_error, workflow_trace_base
+from .workflows.typing import WorkflowRuntime
 
 
 PLANNING_SYSTEM_PROMPT = """你是 NovelForge 的规划类 Agent Workflow。
@@ -62,6 +66,21 @@ JSON schema:
 """
 
 
+class PlanningWorkflowState(TypedDict, total=False):
+    request: PlanningExpandRequest | PlanningReconcileRequest
+    runtime: WorkflowRuntime
+    workflow: str
+    request_payload: dict[str, Any]
+    current_file: str
+    current_file_hash: str
+    retrieval_request: RetrieveContextRequest
+    retrieval_context: RetrieveContextResponse
+    prompt: list[dict[str, str]]
+    provider_result: ProviderResult
+    response: PlanningWorkflowResponse
+    error: Exception
+
+
 async def run_planning_expand_workflow(
     request: PlanningExpandRequest,
     *,
@@ -71,22 +90,24 @@ async def run_planning_expand_workflow(
     max_output_tokens: int,
     trace_store: TraceStore,
 ) -> PlanningWorkflowResponse:
-    retrieval_request = build_expand_retrieval_request(request)
-    retrieval_context = await retriever.retrieve(retrieval_request)
-    prompt = build_expand_prompt(request, retrieval_context)
-    return await run_planning_provider(
-        request_id=request.request_id,
-        request_payload=request.model_dump(),
-        workflow="planning_expand",
-        prompt=prompt,
-        retrieval_context=retrieval_context,
-        provider=provider,
-        model=model,
-        max_output_tokens=max_output_tokens,
-        trace_store=trace_store,
-        current_file=request.current_file,
-        current_file_hash=request.current_file_hash,
+    graph = build_planning_workflow_graph()
+    final_state = await graph.ainvoke(
+        {
+            "request": request,
+            "runtime": WorkflowRuntime(
+                provider=provider,
+                retriever=retriever,
+                model=model,
+                max_output_tokens=max_output_tokens,
+                trace_store=trace_store,
+            ),
+            "workflow": "planning_expand",
+            "request_payload": request.model_dump(),
+            "current_file": request.current_file,
+            "current_file_hash": request.current_file_hash,
+        }
     )
+    return final_state["response"]
 
 
 async def run_planning_reconcile_workflow(
@@ -98,87 +119,184 @@ async def run_planning_reconcile_workflow(
     max_output_tokens: int,
     trace_store: TraceStore,
 ) -> PlanningWorkflowResponse:
-    retrieval_request = build_reconcile_retrieval_request(request)
-    retrieval_context = await retriever.retrieve(retrieval_request)
-    prompt = build_reconcile_prompt(request, retrieval_context)
-    return await run_planning_provider(
-        request_id=request.request_id,
-        request_payload=request.model_dump(),
-        workflow="planning_reconcile",
-        prompt=prompt,
-        retrieval_context=retrieval_context,
-        provider=provider,
-        model=model,
-        max_output_tokens=max_output_tokens,
-        trace_store=trace_store,
-        current_file=request.current_file,
-        current_file_hash=request.current_file_hash,
+    graph = build_planning_workflow_graph()
+    final_state = await graph.ainvoke(
+        {
+            "request": request,
+            "runtime": WorkflowRuntime(
+                provider=provider,
+                retriever=retriever,
+                model=model,
+                max_output_tokens=max_output_tokens,
+                trace_store=trace_store,
+            ),
+            "workflow": "planning_reconcile",
+            "request_payload": request.model_dump(),
+            "current_file": request.current_file,
+            "current_file_hash": request.current_file_hash,
+        }
     )
+    return final_state["response"]
 
 
-async def run_planning_provider(
-    *,
-    request_id: str,
-    request_payload: dict[str, Any],
-    workflow: str,
-    prompt: list[dict[str, str]],
-    retrieval_context: RetrieveContextResponse,
-    provider: GenerationProvider,
-    model: str,
-    max_output_tokens: int,
-    trace_store: TraceStore,
-    current_file: str,
-    current_file_hash: str,
-) -> PlanningWorkflowResponse:
-    trace_payload: dict[str, Any] = {
-        "request": request_payload,
-        "workflow": workflow,
-        "retrieval_context": retrieval_context.model_dump(),
-        "prompt": prompt,
-        "model": model,
-    }
+def build_planning_workflow_graph():
+    builder = StateGraph(PlanningWorkflowState)
+    builder.add_node("request_planner", planning_request_planner_node)
+    builder.add_node("retrieve_context", planning_retrieve_context_node)
+    builder.add_node("prompt_builder", planning_prompt_builder_node)
+    builder.add_node("provider", planning_provider_node)
+    builder.add_node("response_parser", planning_response_parser_node)
+    builder.add_node("save_trace", planning_save_trace_node)
+    builder.add_node("error_response", planning_error_response_node)
+
+    builder.add_edge(START, "request_planner")
+    builder.add_conditional_edges(
+        "request_planner",
+        lambda state: route_on_error(state, "retrieve_context"),
+        {"retrieve_context": "retrieve_context", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "retrieve_context",
+        lambda state: route_on_error(state, "prompt_builder"),
+        {"prompt_builder": "prompt_builder", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "prompt_builder",
+        lambda state: route_on_error(state, "provider"),
+        {"provider": "provider", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "provider",
+        lambda state: route_on_error(state, "response_parser"),
+        {"response_parser": "response_parser", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "response_parser",
+        lambda state: route_on_error(state, "save_trace"),
+        {"save_trace": "save_trace", "error_response": "error_response"},
+    )
+    builder.add_edge("save_trace", END)
+    builder.add_edge("error_response", END)
+    return builder.compile(name="PlanningWorkflowGraph")
+
+
+def planning_request_planner_node(state: PlanningWorkflowState) -> dict[str, Any]:
+    request = state["request"]
     try:
-        provider_result = await provider.generate(
-            prompt,
-            model=model,
-            max_output_tokens=max_output_tokens,
-        )
-        response = parse_planning_response(
-            provider_result.text,
-            token_usage=provider_result.token_usage,
-            trace_id=request_id,
-            retrieval_context=retrieval_context,
-            current_file=current_file,
-            current_file_hash=current_file_hash,
-        )
-        trace_store.save(
-            {
-                **trace_payload,
-                "provider_result": provider_result_payload(provider_result),
-                "response": response.model_dump(),
-            },
-            trace_id=request_id,
-        )
-        return response
+        if state["workflow"] == "planning_expand":
+            return {"retrieval_request": build_expand_retrieval_request(request)}
+        return {"retrieval_request": build_reconcile_retrieval_request(request)}
     except Exception as exc:
-        response = PlanningWorkflowResponse(
-            status="error",
-            assistant_message="规划 workflow 请求失败，没有生成文件操作。",
-            actions=[],
-            proposal_suggestions=[],
-            warnings=[str(exc), *retrieval_context.warnings],
-            trace_id=request_id,
-            retrieval_context=retrieval_context,
+        return {"error": exc}
+
+
+async def planning_retrieve_context_node(state: PlanningWorkflowState) -> dict[str, Any]:
+    try:
+        retrieval_context = await state["runtime"].retriever.retrieve(state["retrieval_request"])
+    except Exception as exc:
+        return {"error": exc}
+    return {"retrieval_context": retrieval_context}
+
+
+def planning_prompt_builder_node(state: PlanningWorkflowState) -> dict[str, Any]:
+    try:
+        if state["workflow"] == "planning_expand":
+            prompt = build_expand_prompt(state["request"], state["retrieval_context"])
+        else:
+            prompt = build_reconcile_prompt(state["request"], state["retrieval_context"])
+    except Exception as exc:
+        return {"error": exc}
+    return {"prompt": prompt}
+
+
+async def planning_provider_node(state: PlanningWorkflowState) -> dict[str, Any]:
+    runtime = state["runtime"]
+    try:
+        provider_result = await runtime.provider.generate(
+            state["prompt"],
+            model=runtime.model,
+            max_output_tokens=runtime.max_output_tokens,
         )
-        trace_store.save(
-            {
-                **trace_payload,
-                "error": {"type": exc.__class__.__name__, "message": str(exc)},
-                "response": response.model_dump(),
-            },
-            trace_id=request_id,
+    except Exception as exc:
+        return {"error": exc}
+    return {"provider_result": provider_result}
+
+
+def planning_response_parser_node(state: PlanningWorkflowState) -> dict[str, Any]:
+    try:
+        response = parse_planning_response(
+            state["provider_result"].text,
+            token_usage=state["provider_result"].token_usage,
+            trace_id=state["request"].request_id,
+            retrieval_context=state["retrieval_context"],
+            current_file=state["current_file"],
+            current_file_hash=state["current_file_hash"],
         )
-        return response
+    except Exception as exc:
+        return {"error": exc}
+    return {"response": response}
+
+
+def planning_save_trace_node(state: PlanningWorkflowState) -> dict[str, Any]:
+    state["runtime"].trace_store.save(build_planning_success_trace_payload(state), trace_id=state["request"].request_id)
+    return {"response": state["response"]}
+
+
+def planning_error_response_node(state: PlanningWorkflowState) -> dict[str, Any]:
+    request = state["request"]
+    error = state.get("error") or RuntimeError("PlanningWorkflowGraph failed.")
+    retrieval_context = state.get("retrieval_context")
+    response = PlanningWorkflowResponse(
+        status="error",
+        assistant_message="规划 workflow 请求失败，没有生成文件操作。",
+        actions=[],
+        proposal_suggestions=[],
+        warnings=[str(error), *(retrieval_context.warnings if retrieval_context else [])],
+        trace_id=request.request_id,
+        retrieval_context=retrieval_context,
+    )
+    state["runtime"].trace_store.save(
+        {
+            **build_planning_trace_payload(state),
+            "error": error_payload(error),
+            "response": response.model_dump(),
+        },
+        trace_id=request.request_id,
+    )
+    return {"response": response}
+
+
+def build_planning_trace_payload(state: PlanningWorkflowState) -> dict[str, Any]:
+    runtime = state["runtime"]
+    retrieval_request = state.get("retrieval_request")
+    retrieval_context = state.get("retrieval_context")
+    return {
+        **workflow_trace_base(
+            graph="PlanningWorkflowGraph",
+            stages=[
+                "Request Planner",
+                "Retrieve Context",
+                "Prompt Builder",
+                "Provider",
+                "Response Parser",
+                "Trace Payload",
+            ],
+            request_payload=state["request_payload"],
+            model=runtime.model,
+            workflow=state["workflow"],
+        ),
+        "retrieval_request": retrieval_request.model_dump() if retrieval_request else None,
+        "retrieval_context": retrieval_context.model_dump() if retrieval_context else None,
+        "prompt": state.get("prompt", []),
+    }
+
+
+def build_planning_success_trace_payload(state: PlanningWorkflowState) -> dict[str, Any]:
+    return {
+        **build_planning_trace_payload(state),
+        "provider_result": provider_result_payload(state["provider_result"]),
+        "response": state["response"].model_dump(),
+    }
 
 
 def build_expand_retrieval_request(request: PlanningExpandRequest) -> RetrieveContextRequest:

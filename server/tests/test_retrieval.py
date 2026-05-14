@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -226,8 +227,26 @@ def test_agent_chat_trace_includes_retrieval_context_and_prompt(tmp_path, monkey
         def __init__(self, *, api_key: str | None, base_url: str | None = None):
             self.api_key = api_key
             self.base_url = base_url
+            self.calls = 0
 
         async def generate(self, messages, *, model, max_output_tokens, temperature=None):
+            self.calls += 1
+            if self.calls == 1:
+                return ProviderResult(
+                    text=json.dumps(
+                        {
+                            "target_workflow": "general_agent_chat",
+                            "planning_mode": None,
+                            "user_prompt": "沈照看到秘火后下一段怎么写？",
+                            "summary": "我识别为普通 Agent Chat 请求，将结合上下文生成回复。",
+                            "confidence": 0.92,
+                            "warnings": [],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    model=model,
+                    token_usage={"total_tokens": 5},
+                )
             assert "RAG 检索上下文" in messages[1]["content"]
             assert "秘火" in messages[1]["content"]
             return ProviderResult(
@@ -266,9 +285,10 @@ def test_agent_chat_trace_includes_retrieval_context_and_prompt(tmp_path, monkey
 
         assert response.status_code == 200
         payload = response.json()
-        assert payload["assistant_message"] == "已参考检索上下文。"
+        assert "已参考检索上下文。" in payload["assistant_message"]
         assert payload["retrieval_context"]["packed_context"]
         trace = (trace_dir / "agent-rag-chat.json").read_text(encoding="utf-8")
+        assert "AgentOrchestratorGraph" in trace
         assert "retrieval_context" in trace
         assert "RAG 检索上下文" in trace
     finally:

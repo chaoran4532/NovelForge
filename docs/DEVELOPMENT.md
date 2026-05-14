@@ -23,6 +23,9 @@ docs/     架构、进度、API、开发与启动文档
 
 - `server/src/novel_forge_server/main.py`：FastAPI 路由。
 - `server/src/novel_forge_server/continue_writing.py`：LangGraph 版 ContinueWritingGraph、Planning Reviewer 和 trace payload。
+- `server/src/novel_forge_server/workflows/`：公共 LangGraph runtime、AgentRouterGraph、AgentChatGraph、RewriteGraph。
+- `server/src/novel_forge_server/planning_workflow.py`：LangGraph 版 PlanningWorkflowGraph 和规划 action/proposal 解析。
+- `server/scripts/generate_langgraph_mermaid.py`：用 LangGraph `draw_mermaid()` 生成 `docs/langgraph-workflows.md`。
 - `server/src/novel_forge_server/agent.py`：Agent Chat 请求处理与 JSON action 解析。
 - `server/src/novel_forge_server/prompts.py`：生成和 Agent Chat prompt。
 - `server/src/novel_forge_server/patches.py`：单操作 patch 生成。
@@ -304,6 +307,12 @@ cd server && uv run pytest
 cd plugin && npm run build
 ```
 
+刷新当前已实现 LangGraph workflow 的 Mermaid 文档：
+
+```bash
+cd server && uv run python scripts/generate_langgraph_mermaid.py
+```
+
 涉及 API schema、prompt JSON 协议或文件写入工具时，需要额外手动检查 Obsidian 插件：
 
 - Agent Chat 是否能打开。
@@ -318,15 +327,17 @@ cd plugin && npm run build
 - 调用 `/retrieve/context` 是否能返回 packed context、可解释 rerank reasons，并在 embedding 不可用时降级为 Planning Asset + FTS + graph。
 - `/generate mode=continue` trace 是否包含 `planning_constraints`，Writer / Planning Reviewer prompt 是否能看到章节目标、场景列表和 scene beat 约束。
 - 使用 `Obsidian_test` 偏离样例时，`/generate mode=continue` 是否返回 `planning_deviation` 类型的 `proposal_suggestions`，且持久化为 pending proposal，但不直接写 vault。
-- Agent Chat 输入 `/expand scenes` 是否调用 `/planning/expand` 并把返回 actions 渲染成工具卡片。
-- Agent Chat 输入 `/expand beats` 是否调用 `/planning/expand` 并生成 scene beat 写入卡片。
-- Agent Chat 输入 `/reconcile` 是否调用 `/planning/reconcile` 并返回规划 action 或 `planning_deviation` suggestion。
-- Agent Chat 输入自然语言“帮我把当前章节目标拆成场景列表”是否先调用 `/agent/route`，再进入 `/planning/expand` 并显示工具卡片。
-- Agent Chat 输入自然语言“把这个场景列表拆成 beat”是否通过 `/agent/route` 进入 `/planning/expand mode=scene_list_to_beats`。
-- Agent Chat 输入自然语言“根据当前正文反向同步规划”是否通过 `/agent/route` 进入 `/planning/reconcile`。
-- 普通自然语言“帮我润色当前段落”是否经 `/agent/route` 后降级或继续走 `/agent/chat`。
-- `/planning/expand` 和 `/planning/reconcile` trace 是否包含 request、retrieval context、prompt、provider result 和 response。
-- 自然语言触发规划 workflow 时，开发模式是否同时展示 route trace 和最终 workflow trace。
+- Agent Chat 输入 `/expand scenes` 是否只调用 `/agent/chat`，并由后端 Orchestrator 进入 planning expand 后把返回 actions 渲染成工具卡片。
+- Agent Chat 输入 `/expand beats` 是否只调用 `/agent/chat`，并由后端 Orchestrator 进入 `scene_list_to_beats` 后生成 scene beat 写入卡片。
+- Agent Chat 输入 `/reconcile` 是否只调用 `/agent/chat`，并由后端 Orchestrator 进入 planning reconcile 后返回规划 action 或 `planning_deviation` suggestion。
+- Agent Chat 输入自然语言“帮我把当前章节目标拆成场景列表”是否只调用 `/agent/chat`，并进入 planning expand。
+- Agent Chat 输入自然语言“把这个场景列表拆成 beat”是否只调用 `/agent/chat`，并进入 `planning_expand mode=scene_list_to_beats`。
+- Agent Chat 输入自然语言“根据当前正文反向同步规划”是否只调用 `/agent/chat`，并进入 planning reconcile。
+- Agent Chat 输入“继续写当前章节”是否只调用 `/agent/chat`，并返回追加到当前文件末尾的 `modify_file` action。
+- 普通自然语言“帮我润色当前段落”是否只调用 `/agent/chat`，并走普通 Agent Chat 子图。
+- `/planning/expand` 和 `/planning/reconcile` trace 是否包含 LangGraph runner、request、retrieval context、prompt、provider result 和 response。
+- `/agent/chat`、`/agent/route` 和 `/rewrite` trace 是否包含 LangGraph runner、graph 名称、stages 和原有 viewer 可读字段。
+- 自然语言触发规划 workflow 时，开发模式是否展示 `AgentOrchestratorGraph` trace，并能看到 planner、selected workflow、retrieval context、executor result 和 final response。
 - `/agent/chat`、`/generate mode=continue` 或 `/planning/reconcile` 返回 proposal suggestions 后，`/proposals/list` 是否能看到 pending proposal，且 response / trace 中包含 `proposal_id` 和 `persisted_proposals`。
 - 打开 `NovelForge Proposals` 面板后是否能刷新 pending proposals、拒绝 proposal；有 `accept_actions` 时是否先弹出授权再写入 Markdown，并把写入路径加入 dirty sync 队列。
 - 无自动 `accept_actions` 的 proposal 是否能清楚显示“无自动写入动作”，并允许仅标记 accepted / rejected。
@@ -340,12 +351,12 @@ cd plugin && npm run build
 
 - 后端不直接写 vault。
 - Agent Chat 当前不是流式响应。
-- Agent Chat 开发模式显示请求完成后的 route / workflow trace，不显示实时执行事件流。
+- Agent Chat 开发模式显示请求完成后的 Orchestrator workflow trace，不显示实时执行事件流；`/agent/route` trace 只用于兼容接口直接调试。
 - 初始化计划不写后端 trace。
 - SQLite 基础索引已支持 `files/chunks/entities/mentions/planning_assets/planning_edges/chunks_fts/proposals`，ChromaDB 已支持 chunk 向量索引；除 proposal workflow 状态外，其余仍是派生索引。
 - Agent Chat 写入工具不以 `base_content_hash` 作为主要安全机制。
-- 旧版 `/generate` 和 `/rewrite` 仍使用单 patch 与 hash 校验。
-- FTS5、ChromaDB 和 Hybrid RAG 已可调试检索；`/generate continue` 已由 LangGraph `StateGraph` 执行，planning workflow 和 Agent Chat 已能持久化 proposal suggestions；完整 planning LangGraph 子图、facts 时间线和完整 Consistency Reviewer 尚未实现。
+- `/generate` 和 `/rewrite` 仍使用单 patch 与 hash 校验；其中 `/generate mode=continue` 走 ContinueWritingGraph，`/rewrite` 走 RewriteGraph。
+- FTS5、ChromaDB 和 Hybrid RAG 已可调试检索；AgentOrchestrator、ContinueWriting、PlanningWorkflow、AgentRouter、AgentChat 和 Rewrite 已由 LangGraph `StateGraph` 执行，planning workflow 和 Agent Chat 已能持久化 proposal suggestions；完整 Project / World / Series / Volume / Arc / Plotline 独立规划子图、facts 时间线和完整 Consistency Reviewer 尚未实现。
 
 ## 故障排查
 
