@@ -304,10 +304,19 @@ def build_planning_asset(
         chapter_no=number_from_metadata(frontmatter, "chapter_no", "chapter") or inferred_numbers.get("chapter_no"),
         scene_no=number_from_metadata(frontmatter, "scene_no", "scene") or inferred_numbers.get("scene_no"),
         beat_no=number_from_metadata(frontmatter, "beat_no", "beat") or inferred_numbers.get("beat_no"),
-        summary=summarize_body(body),
+        summary=planning_asset_summary(body, frontmatter),
         content_hash=content_hash,
         metadata_json=metadata_json,
     )
+
+
+def planning_asset_summary(body: str, frontmatter: dict[str, Any]) -> str:
+    summary = frontmatter.get("summary")
+    if summary is not None:
+        text = str(summary).strip()
+        if text:
+            return text
+    return summarize_body(body)
 
 
 def source_type_for(frontmatter: dict[str, Any]) -> str:

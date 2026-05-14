@@ -18,10 +18,13 @@ graph TB
 
     subgraph Orchestrator["AgentOrchestratorGraph"]
         intake["request_intake<br/>接收请求，构建 prompt"]
-        planner["planner<br/>LLM 解析意图 → task_plan<br/>含 primary_task / risk_level / required_reviewers"]
+        planner["planner<br/>LLM 解析意图 → task_plan<br/>含 primary_task / risk_level / budget / tools"]
         risk_gate["risk gate<br/>根据 risk_level + 任务类型<br/>确定 required_reviewers"]
         retrieve["retrieve_context<br/>HybridRetriever"]
-        router["execute_route<br/>根据 primary_task 分发"]
+        loop["agent_loop_controller<br/>选择受控工具"]
+        tool["tool_executor<br/>执行白名单工具"]
+        observe["observe<br/>记录 observation / actions / proposals"]
+        should_continue["should_continue<br/>预算 / 完成条件"]
     end
 
     subgraph SubGraphs["受控子 Graph"]
@@ -41,17 +44,19 @@ graph TB
     end
 
     chat --> intake
-    slash -->|"快速路由<br/>跳过 planner"| router
+    slash -->|"作为普通消息进入 planner"| planner
     api --> continue_w
     api --> rewrite
     api --> planning
     api --> consistency
 
-    intake --> planner --> risk_gate --> retrieve --> router
-    router -->|"continue_current_file"| continue_w
-    router -->|"planning_expand / planning_reconcile"| planning
-    router -->|"general_agent_chat"| agent_chat
-    router -->|"clarify_or_unsupported"| User
+    intake --> planner --> risk_gate --> retrieve --> loop
+    loop --> tool --> observe --> should_continue
+    should_continue -->|"continue"| loop
+    should_continue -->|"finish"| User
+    tool -->|"continue_current_file"| continue_w
+    tool -->|"planning_expand / planning_reconcile"| planning
+    tool -->|"agent_chat"| agent_chat
 
     continue_w --> hybrid
     planning --> hybrid
@@ -76,21 +81,29 @@ graph TB
 ## AgentOrchestratorGraph
 
 ```
-request_intake → planner → retrieve_context → execute_route → response_builder → save_trace
+request_intake → planner → retrieve_context → agent_loop_controller → tool_executor → observe → should_continue
+                                                         ↑                                  ↓
+                                                         └──────────── continue ────────────┘
+should_continue → response_builder → save_trace
                       ↓ 所有节点 → error_response → END
 ```
 
 | 步骤 | 说明 |
 |------|------|
 | `request_intake` | 构建 planner prompt，含当前文件、vault 列表、用户消息 |
-| `planner` | LLM 输出 `task_plan`（或兼容 `target_workflow`），含 risk_level / required_reviewers |
+| `planner` | LLM 输出 `task_plan`（或兼容 `target_workflow`），含 risk_level / required_reviewers / budget / allowed_tools |
 | `risk_gate` | 非 LLM 节点，根据 risk_level + 任务类型补充 required_reviewers |
 | `retrieve_context` | 调用 HybridRetriever 获取 RAG 上下文 |
-| `execute_route` | 根据 primary_task 分发到子 Graph 或内联处理 |
+| `agent_loop_controller` | 根据 task_plan、observations 和预算选择下一个受控工具 |
+| `tool_executor` | 执行白名单工具：retrieve_context / agent_chat / continue / planning / write_chapter / review_chapter / build_file_action |
+| `observe` | 标准化工具结果，累计 actions、proposal_suggestions、warnings 和 trace step |
+| `should_continue` | 根据 finish、预算和任务完成度决定继续循环或结束 |
 | `response_builder` | 组装最终 AgentChatResponse |
 | `save_trace` | 持久化 trace |
 
-**路由目标**：`planning_expand` / `planning_reconcile` / `continue_current_file` / `general_agent_chat` / `clarify_or_unsupported`
+**primary_task**：`planning_expand` / `planning_reconcile` / `continue_current_file` / `general_agent_chat` / `multi_chapter_write` / `clarify_or_unsupported`
+
+**多章节写作**：`multi_chapter_write` 会在 Orchestrator 内循环中逐章执行 `retrieve_context → write_chapter → review_chapter → build_file_action`。默认最多 3 章；章节摘要写入正文文件 frontmatter 的 `summary` 字段。后端仍只返回 `create_file` / `modify_file` actions，由插件授权应用。
 
 ## ContinueWritingGraph（非线性）
 
@@ -248,9 +261,14 @@ User Request
     │                       │               ├── provider (LLM)
     │                       │               └── planning_reviewer (规则) ──→ fail → prompt (重试)
     │                       │
-    │                       └── task_plan.primary_task = "general_agent_chat"
+    │                       ├── task_plan.primary_task = "general_agent_chat"
+    │                       │       │
+    │                       │       └──→ tool_executor(agent_chat) → AgentChatGraph
+    │                       │
+    │                       └── task_plan.primary_task = "multi_chapter_write"
     │                               │
-    │                               └──→ AgentChatGraph
+    │                               └──→ agent loop:
+    │                                   retrieve_context → write_chapter → review_chapter → build_file_action
     │
     ├── /generate?mode=continue ──→ ContinueWritingGraph (直接)
     ├── /rewrite                  ──→ RewriteGraph (直接)

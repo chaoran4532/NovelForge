@@ -75,3 +75,24 @@ status: "draft"
     assert indexed.planning_asset.volume_no == 1
     assert indexed.planning_asset.chapter_no == 1
     assert indexed.planning_asset.scene_no == 1
+
+
+def test_draft_chunk_summary_prefers_frontmatter_summary():
+    content = """---
+nf_type: "draft_chunk"
+project: "长夜"
+volume: "第01卷"
+chapter: "第002章"
+summary: "沈照在第二章确认玄铁令与秘火同源。"
+---
+
+# 第002章
+
+这一章正文很长，索引摘要应优先使用 frontmatter。
+"""
+
+    indexed = parse_markdown("小说设定/05_正文/第01卷/第002章.md", content, "hash-summary")
+
+    assert indexed.planning_asset is not None
+    assert indexed.planning_asset.asset_type == "draft_chunk"
+    assert indexed.planning_asset.summary == "沈照在第二章确认玄铁令与秘火同源。"

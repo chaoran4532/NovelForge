@@ -11,7 +11,7 @@ Proposal 机制：新实体、新事实、新关系先进入待确认
 LangGraph Foundation：统一内部 runtime，并迁移 Agent Orchestrator、planning、agent route/chat、rewrite 编排
 ```
 
-当前已经完成 Proposal 机制最小闭环，并把 `/agent/chat` 改为单一对话主入口。插件聊天主流程只把用户文本发给 `/agent/chat`；后端 `AgentOrchestratorGraph` 负责识别目的、生成简短计划，并受控调用规划、续写或普通聊天子图。旧 `/agent/route`、`/planning/expand`、`/planning/reconcile` 接口继续保留兼容和调试能力。
+当前已经完成 Proposal 机制最小闭环，并把 `/agent/chat` 改为单一对话主入口。插件聊天主流程只把用户文本发给 `/agent/chat`；后端 `AgentOrchestratorGraph` 负责识别目的、生成简短计划，并在受控 `plan → tool → observe` 循环中调用规划、续写、普通聊天或多章节写作工具。旧 `/agent/route`、`/planning/expand`、`/planning/reconcile` 接口继续保留兼容和调试能力。
 
 已落地内容：
 
@@ -26,7 +26,7 @@ LangGraph Foundation：统一内部 runtime，并迁移 Agent Orchestrator、pla
 - `/search_fts`：按关键词执行 SQLite FTS5/BM25 检索，返回 chunk、路径、行号、snippet、score 和 matched entities。
 - `/search_vector`：按语义执行 ChromaDB 向量检索，返回 chunk、路径、行号、distance、score、metadata 和 matched entities。
 - `/retrieve/context`：Hybrid RAG 调试接口，组合 Planning Asset、graph、FTS5/BM25 和 ChromaDB 向量召回，返回 packed context、hits、sections、planning assets 和 warnings。
-- `/agent/chat`：LangGraph `AgentOrchestratorGraph` 版单一对话入口，内部路由到 planning expand、planning reconcile、continue current file、普通 Agent Chat 或澄清降级。
+- `/agent/chat`：LangGraph `AgentOrchestratorGraph` 版单一对话入口，内部通过 agent loop 调用 planning expand、planning reconcile、continue current file、普通 Agent Chat、多章节写作或澄清降级工具。
 - `/agent/route`：LangGraph `AgentRouterGraph` 版轻量 Request Planner，保留为兼容和调试接口。
 - `AgentChatGraph`：作为 Orchestrator 的普通聊天子图，每轮自动注入 Hybrid RAG packed context，并在 trace 中保存 retrieval context 和 prompt。
 - `/planning/expand`：LangGraph `PlanningWorkflowGraph` 版规划扩展 workflow，支持 `chapter_to_scene_list` 和 `scene_list_to_beats`，返回待授权 `AgentFileAction`。
@@ -69,7 +69,7 @@ LangGraph Foundation：统一内部 runtime，并迁移 Agent Orchestrator、pla
 - Agent Chat 上下文：当前文件、选区、附近正文、vault 文件列表、显式 `@file` 文件全文。
 - Continue Writing Graph：使用 LangGraph `StateGraph` 编排 Request Planner、Retrieve Context、Writer、Planning Reviewer、Patch Builder、Trace Payload。
 - Planning Workflow Graph：使用 LangGraph `StateGraph` 编排 Request Planner、Retrieve Context、Prompt Builder、Provider、Response Parser、Trace Payload。
-- Agent Orchestrator Graph：使用 LangGraph `StateGraph` 编排 request intake、planner、RAG 检索、受控子图执行、response builder 和 trace。
+- Agent Orchestrator Graph：使用 LangGraph `StateGraph` 编排 request intake、planner、RAG 检索、受控工具循环、response builder 和 trace；多章节写作会逐章检索、生成、审阅并返回 `create_file` / `modify_file` actions。
 - Agent Router / Chat Graph：使用 LangGraph `StateGraph` 编排兼容 route 判断，以及普通聊天子图的 RAG 检索、prompt、provider、response parser 和 trace。
 - Rewrite Graph：使用 LangGraph `StateGraph` 编排 prompt、provider、patch builder、response builder 和 trace。
 - 写入授权：`Write`、`Edit`、`CreateFolder`、`Delete` 工具卡片。
@@ -175,11 +175,11 @@ LangGraph Foundation：统一内部 runtime，并迁移 Agent Orchestrator、pla
 | 单一聊天主入口 | 已实现，插件聊天主流程只调用 `/agent/chat` |
 | AgentOrchestratorGraph | 已实现，`/agent/chat` 内部进入 LangGraph `StateGraph` |
 | 受控 Planner | 已实现，用 LLM 输出 `target_workflow`、`planning_mode`、`user_prompt`、`summary`、`confidence`、`warnings` |
-| 子图路由 | 已实现 `planning_expand`、`planning_reconcile`、`continue_current_file`、`general_agent_chat`、`clarify_or_unsupported` |
+| 子图 / 工具执行 | 已实现 `planning_expand`、`planning_reconcile`、`continue_current_file`、`general_agent_chat`、`multi_chapter_write`、`clarify_or_unsupported` |
 | slash 文本兼容 | 已实现，`/expand scenes`、`/expand beats`、`/reconcile` 作为普通文本由后端识别 |
 | 自然语言触发规划 | 已实现，可路由到 `chapter_to_scene_list`、`scene_list_to_beats` 和 `planning_reconcile` |
 | 安全降级 | 已实现，低置信、非法 JSON 或缺少当前文件时降级到普通聊天或澄清消息 |
-| trace 可审计 | 已实现，Orchestrator trace 保存 planner、selected workflow、retrieval context、executor result 和 final response |
+| trace 可审计 | 已实现，Orchestrator trace 保存 planner、selected workflow、retrieval context、agent_loop steps、executor result 和 final response |
 | 兼容接口 | 已保留 `/agent/route`、`/planning/expand`、`/planning/reconcile` 用于调试、测试和旧调用方 |
 
 ## 当前限制

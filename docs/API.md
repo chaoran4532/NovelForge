@@ -27,7 +27,7 @@ http://127.0.0.1:8765
 NovelForge: Open Agent Chat
 ```
 
-插件聊天主流程只调用这个接口。后端内部先进入 LangGraph `AgentOrchestratorGraph`，由 planner 判断用户文本目标，再受控调用 planning expand、planning reconcile、continue current file、普通 Agent Chat 或澄清降级子流程。`/expand scenes`、`/expand beats`、`/reconcile` 这类 slash 文本也会作为普通消息发送到本接口，由后端识别。
+插件聊天主流程只调用这个接口。后端内部先进入 LangGraph `AgentOrchestratorGraph`，由 planner 判断用户文本目标，再进入受控 `plan → tool → observe` 循环。循环可调用 planning expand、planning reconcile、continue current file、普通 Agent Chat、多章节写作工具或澄清降级子流程。`/expand scenes`、`/expand beats`、`/reconcile` 这类 slash 文本也会作为普通消息发送到本接口，由后端识别。
 
 ### 请求
 
@@ -68,6 +68,27 @@ NovelForge: Open Agent Chat
 ```
 
 `context_files` 会包含当前工作文件和显式 `@file` 引用的文件全文。`active_file_hash`、`content_hash` 和 `known_context_files.content_hash` 只用于后端解析 action 后补齐 `base_content_hash`，以及插件授权写入时做文件版本校验；这些哈希不会注入给模型看的 Agent prompt。`known_context_files` 当前主要为后续会话记忆扩展预留。
+
+### 多章节写作
+
+当用户要求“连续写两章 / 写两三章 / 写更多章节 / 生成后面几章”时，Orchestrator 会选择 `multi_chapter_write`，在内部循环中逐章执行检索、章节生成、章节审阅和文件 action 构建。默认最多生成 3 章；用户未明确数量时默认 2 章。
+
+多章节 action 仍使用现有响应字段：
+
+- 新章节文件不存在：返回 `create_file` action。
+- 目标章节文件已存在且本次请求提供了全文：返回 `modify_file` action。
+- 目标章节文件已存在但没有全文上下文：跳过该章并返回 warning，避免覆盖未知内容。
+
+章节摘要写入正文文件 frontmatter：
+
+```yaml
+---
+nf_type: "draft_chunk"
+volume: "第01卷"
+chapter: "第002章"
+summary: "本章摘要..."
+---
+```
 
 ### 响应
 
@@ -115,9 +136,9 @@ NovelForge: Open Agent Chat
 }
 ```
 
-Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新事实、新关系和高风险规划变更。合法 suggestions 会自动写入 `/proposals/list` 可见的待确认 proposal。若用户请求“继续写当前章节”，Orchestrator 会基于当前文件全文和检索上下文生成追加到文件末尾的 `modify_file` action；缺少当前文件时返回澄清消息，不生成写入 action。
+Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新事实、新关系和高风险规划变更。合法 suggestions 会自动写入 `/proposals/list` 可见的待确认 proposal。若用户请求“继续写当前章节”，Orchestrator 会基于当前文件全文和检索上下文生成追加到文件末尾的 `modify_file` action；缺少当前文件时返回澄清消息，不生成写入 action。若用户请求多章节写作，Orchestrator 会返回多个待授权的 `create_file` / `modify_file` actions。
 
-`trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 Orchestrator request、planner、selected workflow、RAG 检索、executor result、最终 response 和错误信息。
+`trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 Orchestrator request、planner、selected workflow、RAG 检索、agent loop steps、executor result、最终 response 和错误信息。
 
 ## `POST /agent/route`
 
@@ -171,6 +192,8 @@ Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新�
 写入约束：
 
 - 所有文件变更都必须由用户授权。
+- 插件支持“本会话始终允许”。当前会话授权 key 为工具级：`create_file → Write`、`modify_file → Edit`、`create_folder → CreateFolder`；`delete_file` 为 `Delete:路径`。
+- 因此多章节生成返回多个 `create_file` actions 时，用户允许本会话 `Write` 后，同会话后续 `Write` action 可复用授权。
 - vault 路径必须是相对路径，不能以 `/`、`.` 开头，也不能包含 `..`。
 - `Edit` 默认要求 `old_string` 只出现一次。
 - `Delete` 固定按高风险操作处理。

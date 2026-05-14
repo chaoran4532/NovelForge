@@ -29,6 +29,19 @@ from novel_forge_server.schemas import (
     WritePolicy,
 )
 
+from .agent_tools import (
+    CONTROLLED_TOOL_NAMES,
+    build_budget_state,
+    build_chapter_file_action,
+    build_review_chapter_prompt,
+    build_write_chapter_prompt,
+    budget_exceeded,
+    increment_budget,
+    infer_next_chapter_plan,
+    observation_payload,
+    parse_review_chapter_result,
+    parse_write_chapter_result,
+)
 from .runtime import error_payload, load_json_object, provider_result_payload, route_on_error, workflow_trace_base
 from .typing import WorkflowRuntime
 
@@ -38,6 +51,7 @@ OrchestratorTarget = Literal[
     "planning_reconcile",
     "continue_current_file",
     "general_agent_chat",
+    "multi_chapter_write",
     "clarify_or_unsupported",
 ]
 
@@ -50,16 +64,19 @@ ORCHESTRATOR_SYSTEM_PROMPT = """你是 NovelForge 的 Agent Orchestrator。
 JSON schema（新 task_plan 格式，推荐）:
 {
   "task_plan": {
-    "primary_task": "planning_expand | planning_reconcile | continue_current_file | general_agent_chat | clarify_or_unsupported",
+    "primary_task": "planning_expand | planning_reconcile | continue_current_file | general_agent_chat | multi_chapter_write | clarify_or_unsupported",
+    "goal": "用户目标",
     "subtasks": [],
+    "allowed_tools": ["retrieve_context", "write_chapter", "review_chapter", "build_file_action", "finish"],
     "risk_level": "low | medium | high",
     "budget": {
-      "max_writer_calls": 3,
-      "max_reviewer_calls": 3,
-      "max_tool_calls": 5
+      "max_steps": 12,
+      "max_model_calls": 8,
+      "max_tool_calls": 10,
+      "max_chapters": 3
     },
     "required_reviewers": ["grounding", "consistency", "patch_safety"],
-    "write_mode": "append | replace | none"
+    "write_mode": "append | replace | create | none"
   },
   "planning_mode": "chapter_to_scene_list | scene_list_to_beats | null",
   "user_prompt": "转发给目标 workflow 的补充要求",
@@ -79,6 +96,7 @@ risk_level 判定：
 - 用户要求拆场景、生成场景列表、把章节目标细化成场景，或输入 /expand scenes → primary_task=planning_expand + planning_mode=chapter_to_scene_list。
 - 用户要求拆 beat、生成节拍、把场景列表细化成 beat，或输入 /expand beats → primary_task=planning_expand + planning_mode=scene_list_to_beats。
 - 用户要求对齐规划、反向更新规划、检查正文是否偏离规划、同步正文变化到规划，或输入 /reconcile → primary_task=planning_reconcile。
+- 用户要求连续写两三章、写更多章节、生成后面几章、下一批章节 → primary_task=multi_chapter_write。
 - 用户要求继续写、续写、往当前章节后面写 → primary_task=continue_current_file。
 - 普通问答、整理设定、创建文件、自由文件操作、无法明确归入受控规划/续写的请求 → primary_task=general_agent_chat。
 - 需要写入但没有当前文件时 → primary_task=clarify_or_unsupported。
@@ -114,6 +132,24 @@ class AgentOrchestratorState(TypedDict, total=False):
     plan: dict[str, Any]
     retrieval_request: RetrieveContextRequest
     retrieval_context: RetrieveContextResponse
+    pending_tool_call: dict[str, Any]
+    tool_result: dict[str, Any]
+    agent_loop_steps: list[dict[str, Any]]
+    observations: list[dict[str, Any]]
+    accumulated_actions: list[AgentFileAction]
+    accumulated_proposals: list[Any]
+    accumulated_warnings: list[str]
+    budget_state: dict[str, int]
+    chapter_plan: list[dict[str, Any]]
+    current_chapter_index: int
+    current_retrieval_context: RetrieveContextResponse
+    current_chapter_draft: dict[str, Any]
+    current_chapter_review: dict[str, Any]
+    previous_chapter_summary: str
+    final_agent_message: str
+    final_status: Literal["success", "error", "partial_success"]
+    loop_done: bool
+    loop_should_continue: bool
     executor_response: AgentChatResponse
     executor_trace_id: str | None
     executor_trace: dict[str, Any] | None
@@ -157,7 +193,10 @@ def build_agent_orchestrator_state_graph():
     builder.add_node("request_intake", orchestrator_request_intake_node)
     builder.add_node("planner", orchestrator_planner_node)
     builder.add_node("retrieve_context", orchestrator_retrieve_context_node)
-    builder.add_node("execute_route", orchestrator_execute_route_node)
+    builder.add_node("agent_loop_controller", orchestrator_agent_loop_controller_node)
+    builder.add_node("tool_executor", orchestrator_tool_executor_node)
+    builder.add_node("observe", orchestrator_observe_node)
+    builder.add_node("should_continue", orchestrator_should_continue_node)
     builder.add_node("response_builder", orchestrator_response_builder_node)
     builder.add_node("save_trace", orchestrator_save_trace_node)
     builder.add_node("error_response", orchestrator_error_response_node)
@@ -175,13 +214,36 @@ def build_agent_orchestrator_state_graph():
     )
     builder.add_conditional_edges(
         "retrieve_context",
-        lambda state: route_on_error(state, "execute_route"),
-        {"execute_route": "execute_route", "error_response": "error_response"},
+        lambda state: route_on_error(state, "agent_loop_controller"),
+        {"agent_loop_controller": "agent_loop_controller", "error_response": "error_response"},
     )
     builder.add_conditional_edges(
-        "execute_route",
-        lambda state: route_on_error(state, "response_builder"),
-        {"response_builder": "response_builder", "error_response": "error_response"},
+        "agent_loop_controller",
+        route_after_agent_loop_controller,
+        {
+            "tool_executor": "tool_executor",
+            "response_builder": "response_builder",
+            "error_response": "error_response",
+        },
+    )
+    builder.add_conditional_edges(
+        "tool_executor",
+        lambda state: route_on_error(state, "observe"),
+        {"observe": "observe", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "observe",
+        lambda state: route_on_error(state, "should_continue"),
+        {"should_continue": "should_continue", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "should_continue",
+        route_after_should_continue,
+        {
+            "agent_loop_controller": "agent_loop_controller",
+            "response_builder": "response_builder",
+            "error_response": "error_response",
+        },
     )
     builder.add_conditional_edges(
         "response_builder",
@@ -316,24 +378,377 @@ async def orchestrator_retrieve_context_node(state: AgentOrchestratorState) -> d
     return {"retrieval_context": retrieval_context}
 
 
-async def orchestrator_execute_route_node(state: AgentOrchestratorState) -> dict[str, Any]:
-    target = state["plan"]["target_workflow"]
-    if target == "planning_expand":
-        return await execute_planning_expand(state)
-    if target == "planning_reconcile":
-        return await execute_planning_reconcile(state)
-    if target == "continue_current_file":
-        return await execute_continue_current_file(state)
-    if target == "clarify_or_unsupported":
-        return {"executor_response": build_clarify_response(state)}
-    return await execute_general_agent_chat(state)
+def orchestrator_agent_loop_controller_node(state: AgentOrchestratorState) -> dict[str, Any]:
+    try:
+        initialized = initialize_agent_loop_state(state)
+        current = {**state, **initialized}
+        if current.get("loop_done"):
+            return initialized
+
+        target = current["plan"]["target_workflow"]
+        observations = current.get("observations") or []
+        chapter_plan = current.get("chapter_plan") or []
+        current_index = current.get("current_chapter_index", 0)
+
+        if target == "clarify_or_unsupported":
+            return {**initialized, "pending_tool_call": {"tool_name": "clarify_or_unsupported", "tool_input": {}}}
+        if target in {"planning_expand", "planning_reconcile", "continue_current_file", "general_agent_chat"} and not observations:
+            return {**initialized, "pending_tool_call": {"tool_name": target_to_tool_name(target), "tool_input": {}}}
+        if target in {"planning_expand", "planning_reconcile", "continue_current_file", "general_agent_chat"}:
+            return {**initialized, "loop_done": True}
+
+        if target == "multi_chapter_write":
+            if current_index >= len(chapter_plan):
+                return {**initialized, "loop_done": True}
+            last_tool = observations[-1]["tool_name"] if observations else ""
+            chapter = chapter_plan[current_index]
+            if not observations or last_tool == "build_file_action":
+                if current_index >= len(chapter_plan):
+                    return {**initialized, "loop_done": True}
+                query = f"{chapter.get('chapter_label')} {chapter.get('user_prompt') or current['plan'].get('user_prompt', '')}"
+                return {
+                    **initialized,
+                    "pending_tool_call": {
+                        "tool_name": "retrieve_context",
+                        "tool_input": {
+                            "query": query,
+                            "chapter_index": current_index,
+                            "chapter": chapter,
+                        },
+                    },
+                }
+            if last_tool == "retrieve_context":
+                return {
+                    **initialized,
+                    "pending_tool_call": {
+                        "tool_name": "write_chapter",
+                        "tool_input": {"chapter_index": current_index, "chapter": chapter},
+                    },
+                }
+            if last_tool == "write_chapter":
+                return {
+                    **initialized,
+                    "pending_tool_call": {
+                        "tool_name": "review_chapter",
+                        "tool_input": {"chapter_index": current_index, "chapter": chapter},
+                    },
+                }
+            if last_tool == "review_chapter":
+                return {
+                    **initialized,
+                    "pending_tool_call": {
+                        "tool_name": "build_file_action",
+                        "tool_input": {"chapter_index": current_index, "chapter": chapter},
+                    },
+                }
+
+        return {**initialized, "loop_done": True}
+    except Exception as exc:
+        return {"error": exc}
+
+
+def initialize_agent_loop_state(state: AgentOrchestratorState) -> dict[str, Any]:
+    if state.get("budget_state"):
+        return {}
+    plan = state["plan"]
+    task_plan = plan.get("task_plan") or {}
+    budget_state = build_budget_state(task_plan)
+    chapter_plan = []
+    if plan.get("target_workflow") == "multi_chapter_write":
+        chapter_plan = infer_next_chapter_plan(
+            state["request"],
+            {**task_plan, "goal": plan.get("user_prompt")},
+            max_chapters=budget_state.get("max_chapters", 3),
+        )
+    return {
+        "agent_loop_steps": [],
+        "observations": [],
+        "accumulated_actions": [],
+        "accumulated_proposals": [],
+        "accumulated_warnings": [],
+        "budget_state": budget_state,
+        "chapter_plan": chapter_plan,
+        "current_chapter_index": 0,
+        "previous_chapter_summary": "",
+        "final_status": "success",
+        "loop_done": False,
+        "loop_should_continue": True,
+    }
+
+
+def route_after_agent_loop_controller(state: AgentOrchestratorState) -> str:
+    if state.get("error"):
+        return "error_response"
+    if state.get("loop_done") and not state.get("pending_tool_call"):
+        return "response_builder"
+    return "tool_executor"
+
+
+async def orchestrator_tool_executor_node(state: AgentOrchestratorState) -> dict[str, Any]:
+    tool_call = state.get("pending_tool_call") or {}
+    tool_name = str(tool_call.get("tool_name") or "")
+    if tool_name not in CONTROLLED_TOOL_NAMES:
+        return {
+            "tool_result": {
+                "tool_name": tool_name or "unknown",
+                "status": "error",
+                "warnings": [f"Unsupported agent tool: {tool_name}"],
+            }
+        }
+    budget_warning = budget_exceeded(state["budget_state"], tool_name)
+    if budget_warning:
+        return {
+            "tool_result": {
+                "tool_name": tool_name,
+                "status": "partial_success",
+                "finish": True,
+                "warnings": [budget_warning],
+            }
+        }
+    try:
+        if tool_name == "clarify_or_unsupported":
+            response = build_clarify_response(state)
+            return {"tool_result": {"tool_name": tool_name, "status": response.status, "response": response, "finish": True}}
+        if tool_name == "agent_chat":
+            result = await execute_general_agent_chat(state)
+            return {"tool_result": {"tool_name": tool_name, "status": "success", **result, "finish": True}}
+        if tool_name == "continue_current_file":
+            result = await execute_continue_current_file(state)
+            return {"tool_result": {"tool_name": tool_name, "status": "success", **result, "finish": True}}
+        if tool_name == "planning_expand":
+            result = await execute_planning_expand(state)
+            return {"tool_result": {"tool_name": tool_name, "status": "success", **result, "finish": True}}
+        if tool_name == "planning_reconcile":
+            result = await execute_planning_reconcile(state)
+            return {"tool_result": {"tool_name": tool_name, "status": "success", **result, "finish": True}}
+        if tool_name == "retrieve_context":
+            return await execute_agent_retrieve_context_tool(state)
+        if tool_name == "write_chapter":
+            return await execute_write_chapter_tool(state)
+        if tool_name == "review_chapter":
+            return await execute_review_chapter_tool(state)
+        if tool_name == "build_file_action":
+            return execute_build_file_action_tool(state)
+        if tool_name == "finish":
+            return {"tool_result": {"tool_name": tool_name, "status": "success", "finish": True}}
+    except Exception as exc:
+        return {"error": exc}
+    return {"tool_result": {"tool_name": tool_name, "status": "error", "warnings": [f"Tool was not handled: {tool_name}"]}}
+
+
+def orchestrator_observe_node(state: AgentOrchestratorState) -> dict[str, Any]:
+    try:
+        tool_result = state.get("tool_result") or {}
+        tool_name = str(tool_result.get("tool_name") or state.get("pending_tool_call", {}).get("tool_name") or "unknown")
+        warnings = string_list(tool_result.get("warnings"))
+        budget_state = increment_budget(state["budget_state"], tool_name)
+        observations = [
+            *(state.get("observations") or []),
+            {
+                "tool_name": tool_name,
+                "status": tool_result.get("status", "success"),
+                "summary": tool_result.get("summary") or "",
+                "warnings": warnings,
+            },
+        ]
+        loop_steps = [
+            *(state.get("agent_loop_steps") or []),
+            {
+                "step_index": len(state.get("agent_loop_steps") or []),
+                "tool_name": tool_name,
+                "tool_input": observation_payload((state.get("pending_tool_call") or {}).get("tool_input") or {}),
+                "observation": observation_payload(tool_result),
+                "warnings": warnings,
+                "token_usage": tool_result.get("token_usage"),
+            },
+        ]
+        updates: dict[str, Any] = {
+            "observations": observations,
+            "agent_loop_steps": loop_steps,
+            "budget_state": budget_state,
+            "pending_tool_call": {},
+            "tool_result": {},
+            "accumulated_warnings": dedupe_preserve_order([*(state.get("accumulated_warnings") or []), *warnings]),
+        }
+        response = tool_result.get("executor_response") or tool_result.get("response")
+        if response:
+            updates.update(
+                {
+                    "executor_response": response,
+                    "executor_trace_id": tool_result.get("executor_trace_id") or getattr(response, "trace_id", None),
+                    "executor_trace": tool_result.get("executor_trace"),
+                    "loop_done": True,
+                }
+            )
+        if tool_result.get("retrieval_context"):
+            updates["current_retrieval_context"] = tool_result["retrieval_context"]
+        if tool_result.get("chapter_draft"):
+            updates["current_chapter_draft"] = tool_result["chapter_draft"]
+            updates["accumulated_proposals"] = [
+                *(state.get("accumulated_proposals") or []),
+                *tool_result["chapter_draft"].get("proposal_suggestions", []),
+            ]
+        if tool_result.get("chapter_review"):
+            updates["current_chapter_review"] = tool_result["chapter_review"]
+            updates["accumulated_proposals"] = [
+                *(updates.get("accumulated_proposals") or state.get("accumulated_proposals") or []),
+                *tool_result["chapter_review"].get("proposal_suggestions", []),
+            ]
+            if tool_result["chapter_review"].get("status") in {"warning", "fail"}:
+                updates["final_status"] = "partial_success"
+        if "action" in tool_result:
+            action = tool_result.get("action")
+            actions = list(state.get("accumulated_actions") or [])
+            if action:
+                actions.append(action)
+            updates["accumulated_actions"] = actions
+            updates["previous_chapter_summary"] = str((state.get("current_chapter_draft") or {}).get("chapter_summary") or state.get("previous_chapter_summary") or "")
+            updates["current_chapter_index"] = state.get("current_chapter_index", 0) + 1
+            updates["current_chapter_draft"] = {}
+            updates["current_chapter_review"] = {}
+        if tool_result.get("finish"):
+            updates["loop_done"] = True
+        return updates
+    except Exception as exc:
+        return {"error": exc}
+
+
+def orchestrator_should_continue_node(state: AgentOrchestratorState) -> dict[str, Any]:
+    if state.get("loop_done"):
+        return {"loop_should_continue": False}
+    target = state.get("plan", {}).get("target_workflow")
+    if target == "multi_chapter_write" and state.get("current_chapter_index", 0) < len(state.get("chapter_plan") or []):
+        return {"loop_should_continue": True}
+    return {"loop_should_continue": False, "loop_done": True}
+
+
+def route_after_should_continue(state: AgentOrchestratorState) -> str:
+    if state.get("error"):
+        return "error_response"
+    if state.get("loop_should_continue"):
+        return "agent_loop_controller"
+    return "response_builder"
+
+
+def target_to_tool_name(target: str) -> str:
+    if target == "general_agent_chat":
+        return "agent_chat"
+    return target
+
+
+async def execute_agent_retrieve_context_tool(state: AgentOrchestratorState) -> dict[str, Any]:
+    tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
+    request = state["request"]
+    retrieval_request = RetrieveContextRequest(
+        request_id=f"{request.request_id}-loop-retrieval-{len(state.get('agent_loop_steps') or [])}",
+        query=str(tool_input.get("query") or last_user_message(request)),
+        current_file=request.current_file,
+        selection=request.selection,
+        nearby_text=request.nearby_text,
+        limit=12,
+        max_context_chars=10000,
+        include_debug=True,
+    )
+    retrieval_context = await state["runtime"].retriever.retrieve(retrieval_request)
+    return {
+        "tool_result": {
+            "tool_name": "retrieve_context",
+            "status": "success",
+            "summary": "Retrieved context for agent loop.",
+            "retrieval_request": retrieval_request,
+            "retrieval_context": retrieval_context,
+            "warnings": retrieval_context.warnings,
+        }
+    }
+
+
+async def execute_write_chapter_tool(state: AgentOrchestratorState) -> dict[str, Any]:
+    tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
+    chapter = tool_input.get("chapter") or {}
+    prompt = build_write_chapter_prompt(
+        state["request"],
+        chapter,
+        state.get("current_retrieval_context") or state.get("retrieval_context"),
+        state.get("previous_chapter_summary") or "",
+    )
+    provider_result = await state["runtime"].provider.generate(
+        prompt,
+        model=state["runtime"].model,
+        max_output_tokens=state["runtime"].max_output_tokens,
+        temperature=0.3,
+    )
+    draft = parse_write_chapter_result(provider_result.text, chapter)
+    return {
+        "tool_result": {
+            "tool_name": "write_chapter",
+            "status": "partial_success" if draft.get("warnings") else "success",
+            "summary": draft.get("chapter_summary") or "",
+            "chapter_draft": draft,
+            "warnings": string_list(draft.get("warnings")),
+            "token_usage": provider_result.token_usage,
+            "provider_result": provider_result_payload(provider_result, include_text=True),
+        }
+    }
+
+
+async def execute_review_chapter_tool(state: AgentOrchestratorState) -> dict[str, Any]:
+    tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
+    chapter = tool_input.get("chapter") or {}
+    draft = state.get("current_chapter_draft") or {}
+    prompt = build_review_chapter_prompt(
+        state["request"],
+        chapter,
+        draft,
+        state.get("current_retrieval_context") or state.get("retrieval_context"),
+    )
+    provider_result = await state["runtime"].provider.generate(
+        prompt,
+        model=state["runtime"].model,
+        max_output_tokens=1600,
+        temperature=0.1,
+    )
+    review = parse_review_chapter_result(provider_result.text)
+    return {
+        "tool_result": {
+            "tool_name": "review_chapter",
+            "status": review.get("status", "warning"),
+            "summary": review.get("summary") or "",
+            "chapter_review": review,
+            "warnings": string_list(review.get("warnings")),
+            "token_usage": provider_result.token_usage,
+            "provider_result": provider_result_payload(provider_result, include_text=True),
+        }
+    }
+
+
+def execute_build_file_action_tool(state: AgentOrchestratorState) -> dict[str, Any]:
+    tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
+    chapter = tool_input.get("chapter") or {}
+    action, warnings = build_chapter_file_action(
+        state["request"],
+        chapter,
+        state.get("current_chapter_draft") or {},
+        state.get("current_chapter_review") or {},
+    )
+    return {
+        "tool_result": {
+            "tool_name": "build_file_action",
+            "status": "partial_success" if warnings else "success",
+            "summary": getattr(action, "summary", "") if action else "",
+            "action": action,
+            "warnings": warnings,
+        }
+    }
 
 
 def orchestrator_response_builder_node(state: AgentOrchestratorState) -> dict[str, Any]:
     try:
         request = state["request"]
-        executor_response = state["executor_response"]
         plan = state["plan"]
+        if state.get("executor_response"):
+            executor_response = state["executor_response"]
+        else:
+            executor_response = build_agent_loop_response(state)
         response = executor_response.model_copy(
             update={
                 "trace_id": request.request_id,
@@ -359,6 +774,38 @@ def orchestrator_response_builder_node(state: AgentOrchestratorState) -> dict[st
     except Exception as exc:
         return {"error": exc}
     return {"response": response}
+
+
+def build_agent_loop_response(state: AgentOrchestratorState) -> AgentChatResponse:
+    request = state["request"]
+    actions = state.get("accumulated_actions") or []
+    proposals = state.get("accumulated_proposals") or []
+    warnings = state.get("accumulated_warnings") or []
+    chapter_count = len(actions)
+    if chapter_count:
+        assistant_message = (
+            f"已生成 {chapter_count} 个章节文件操作，请在下方授权 Write/Edit。"
+            "如果选择“本会话始终允许”，同类后续写入会复用会话授权。"
+        )
+    else:
+        assistant_message = state.get("final_agent_message") or "Agent loop completed without file actions."
+        if state.get("plan", {}).get("target_workflow") == "multi_chapter_write":
+            warnings = [*warnings, "No chapter file actions were produced."]
+    status: Literal["success", "error", "partial_success"] = state.get("final_status", "success")
+    if warnings and not actions:
+        status = "partial_success"
+    elif warnings and status == "success":
+        status = "partial_success"
+    return AgentChatResponse(
+        status=status,
+        conversation_id=request.conversation_id or request.request_id,
+        assistant_message=assistant_message,
+        actions=actions,
+        proposal_suggestions=proposals,
+        warnings=dedupe_preserve_order(warnings),
+        trace_id=request.request_id,
+        retrieval_context=state.get("current_retrieval_context") or state.get("retrieval_context"),
+    )
 
 
 def orchestrator_save_trace_node(state: AgentOrchestratorState) -> dict[str, Any]:
@@ -620,7 +1067,7 @@ def parse_orchestrator_plan(
         planning_mode = None
         task_plan["primary_task"] = target
 
-    if target in {"planning_expand", "planning_reconcile", "continue_current_file"} and not (
+    if target in {"planning_expand", "planning_reconcile", "continue_current_file", "multi_chapter_write"} and not (
         request.current_file and request.active_file_content is not None and request.active_file_hash
     ):
         warnings.append("Selected workflow needs an active Markdown file; asking the user for context.")
@@ -655,7 +1102,7 @@ def _normalize_task_plan(
         primary = task_plan.get("primary_task")
         if primary not in {
             "planning_expand", "planning_reconcile", "continue_current_file",
-            "general_agent_chat", "clarify_or_unsupported",
+            "general_agent_chat", "multi_chapter_write", "clarify_or_unsupported",
         }:
             primary = None
         risk_level = task_plan.get("risk_level")
@@ -668,14 +1115,19 @@ def _normalize_task_plan(
         if not isinstance(required_reviewers, list):
             required_reviewers = []
         write_mode = task_plan.get("write_mode")
-        if write_mode not in {"append", "replace", "none"}:
+        if write_mode not in {"append", "replace", "create", "none"}:
             write_mode = "none"
         subtasks = task_plan.get("subtasks")
         if not isinstance(subtasks, list):
             subtasks = []
+        allowed_tools = task_plan.get("allowed_tools")
+        if not isinstance(allowed_tools, list):
+            allowed_tools = []
         return {
             "primary_task": primary or _legacy_target(payload, request),
+            "goal": str(task_plan.get("goal") or payload.get("user_prompt") or last_user_message(request)),
             "subtasks": subtasks,
+            "allowed_tools": [str(tool) for tool in allowed_tools if str(tool) in CONTROLLED_TOOL_NAMES],
             "risk_level": risk_level,
             "budget": budget,
             "required_reviewers": required_reviewers,
@@ -687,10 +1139,12 @@ def _normalize_task_plan(
 
 def _task_plan_from_legacy(payload: dict, request: AgentChatRequest) -> dict[str, Any]:
     target = _legacy_target(payload, request)
-    write_mode = "append" if target == "continue_current_file" else "replace" if target == "planning_reconcile" else "none"
+    write_mode = "append" if target == "continue_current_file" else "replace" if target == "planning_reconcile" else "create" if target == "multi_chapter_write" else "none"
     return {
         "primary_task": target,
+        "goal": last_user_message(request),
         "subtasks": [],
+        "allowed_tools": [],
         "risk_level": "medium",
         "budget": _default_budget(),
         "required_reviewers": [],
@@ -702,14 +1156,16 @@ def _legacy_target(payload: dict, request: AgentChatRequest) -> str:
     target = payload.get("target_workflow")
     if target in {
         "planning_expand", "planning_reconcile", "continue_current_file",
-        "general_agent_chat", "clarify_or_unsupported",
+        "general_agent_chat", "multi_chapter_write", "clarify_or_unsupported",
     }:
         return target
+    if is_multi_chapter_request(last_user_message(request)):
+        return "multi_chapter_write"
     return "general_agent_chat"
 
 
 def _default_budget() -> dict[str, int]:
-    return {"max_writer_calls": 3, "max_reviewer_calls": 3, "max_tool_calls": 5}
+    return {"max_steps": 12, "max_model_calls": 8, "max_tool_calls": 10, "max_chapters": 3, "max_retrieval_calls": 5}
 
 
 def _apply_risk_gate(task_plan: dict[str, Any], request: AgentChatRequest) -> dict[str, Any]:
@@ -729,6 +1185,10 @@ def _apply_risk_gate(task_plan: dict[str, Any], request: AgentChatRequest) -> di
     if primary == "planning_reconcile":
         required.add("consistency")
 
+    if primary == "multi_chapter_write":
+        required.update({"grounding", "consistency", "patch_safety"})
+        risk_level = "high"
+
     if _is_worldbuilding_request(user_prompt):
         required.update({"grounding", "consistency"})
 
@@ -741,6 +1201,7 @@ def _apply_risk_gate(task_plan: dict[str, Any], request: AgentChatRequest) -> di
 
     return {
         **task_plan,
+        "risk_level": risk_level,
         "required_reviewers": sorted(required),
     }
 
@@ -763,7 +1224,9 @@ def fallback_orchestrator_plan(
     text = last_user_message(request)
     target: OrchestratorTarget = "general_agent_chat"
     planning_mode = None
-    if is_continue_request(text):
+    if is_multi_chapter_request(text):
+        target = "multi_chapter_write"
+    elif is_continue_request(text):
         target = "continue_current_file"
     if is_reconcile_request(text):
         target = "planning_reconcile"
@@ -771,16 +1234,18 @@ def fallback_orchestrator_plan(
     if inferred_mode:
         target = "planning_expand"
         planning_mode = inferred_mode
-    if target in {"planning_expand", "planning_reconcile", "continue_current_file"} and not (
+    if target in {"planning_expand", "planning_reconcile", "continue_current_file", "multi_chapter_write"} and not (
         request.current_file and request.active_file_content is not None and request.active_file_hash
     ):
         target = "clarify_or_unsupported"
-    write_mode = "append" if target == "continue_current_file" else "replace" if target == "planning_reconcile" else "none"
+    write_mode = "append" if target == "continue_current_file" else "replace" if target == "planning_reconcile" else "create" if target == "multi_chapter_write" else "none"
     return {
         "target_workflow": target,
         "task_plan": {
             "primary_task": target,
+            "goal": text,
             "subtasks": [],
+            "allowed_tools": [],
             "risk_level": "medium",
             "budget": _default_budget(),
             "required_reviewers": [],
@@ -1075,7 +1540,10 @@ def build_orchestrator_trace_payload(state: AgentOrchestratorState) -> dict[str,
                 "Request Intake",
                 "Planner",
                 "Retrieve Context",
-                "Execute Route",
+                "Agent Loop Controller",
+                "Tool Executor",
+                "Observe",
+                "Should Continue",
                 "Response Builder",
                 "Trace Payload",
             ],
@@ -1098,6 +1566,18 @@ def build_orchestrator_trace_payload(state: AgentOrchestratorState) -> dict[str,
         ),
         "retrieval_request": retrieval_request.model_dump() if retrieval_request else None,
         "retrieval_context": retrieval_context.model_dump() if retrieval_context else None,
+        "agent_loop": {
+            "task_plan": plan.get("task_plan"),
+            "budget": state.get("budget_state"),
+            "steps": state.get("agent_loop_steps", []),
+            "observations": state.get("observations", []),
+            "final_decision": {
+                "loop_done": state.get("loop_done"),
+                "status": state.get("final_status"),
+                "actions": len(state.get("accumulated_actions") or []),
+                "proposal_suggestions": len(state.get("accumulated_proposals") or []),
+            },
+        },
         "executor": {
             "trace_id": state.get("executor_trace_id"),
             "trace": state.get("executor_trace"),
@@ -1140,6 +1620,22 @@ def is_reconcile_request(text: str) -> bool:
     )
 
 
+def is_multi_chapter_request(text: str) -> bool:
+    return any(
+        keyword in text
+        for keyword in (
+            "连续写",
+            "写两三章",
+            "两三章",
+            "写更多章节",
+            "生成后面几章",
+            "后面几章",
+            "下一批章节",
+            "多写几章",
+        )
+    )
+
+
 def is_continue_request(text: str) -> bool:
     return any(keyword in text for keyword in ("继续写", "续写", "往后写", "接着写", "继续当前章节"))
 
@@ -1153,6 +1649,8 @@ def default_plan_summary(target: str, planning_mode: str | None) -> str:
         return "我识别为正文与规划反向对齐，将进入规划 reconcile 流程。"
     if target == "continue_current_file":
         return "我识别为章节续写，将基于当前文件末尾追加一段正文。"
+    if target == "multi_chapter_write":
+        return "我识别为多章节写作请求，将在受控 Agent 循环中逐章生成正文、摘要和待授权写入动作。"
     if target == "clarify_or_unsupported":
         return "我需要更多上下文才能安全执行这个请求。"
     return "我识别为普通 Agent Chat 请求，将结合上下文生成回复或待授权文件操作。"

@@ -33,7 +33,7 @@ LangGraph Foundation：Agent Orchestrator 主入口、规划 workflow、Agent Ro
 - `/planning/reconcile` 已支持正文与规划对比，返回规划文件 action 或 `planning_deviation` suggestion。
 - `/planning/expand` 与 `/planning/reconcile` 已迁移到 LangGraph `PlanningWorkflowGraph`，对外 API 和响应 schema 保持不变。
 - `/agent/chat` 已改为唯一聊天主入口，内部先进入 LangGraph `AgentOrchestratorGraph`。
-- `AgentOrchestratorGraph` 会识别用户目的、生成简短计划，并受控调用 planning expand、planning reconcile、continue current file 或普通 Agent Chat 子图。
+- `AgentOrchestratorGraph` 会识别用户目的、生成简短计划，并在受控 agent loop 中调用 planning expand、planning reconcile、continue current file、普通 Agent Chat 或多章节写作工具。
 - `/agent/route` 保留为兼容和调试接口，内部仍由 LangGraph `AgentRouterGraph` 编排。
 - `/agent/chat` 的普通问答子流程仍复用 LangGraph `AgentChatGraph`。
 - `/rewrite` 已迁移到 LangGraph `RewriteGraph`；`/generate mode=continue` 仍走 `ContinueWritingGraph`。
@@ -41,7 +41,7 @@ LangGraph Foundation：Agent Orchestrator 主入口、规划 workflow、Agent Ro
 - `/proposals/list`、`/proposals/accept`、`/proposals/reject` 已支持 pending proposal 列表、接纳和拒绝。
 - Agent Chat 可解析并持久化 `new_entity`、`new_alias`、`new_fact`、`new_relation`、`planning_asset_update`、`planning_deviation` suggestions。
 - Agent Chat 和 `/generate continue` 已消费 Hybrid RAG。
-- Agent Chat 主流程不再由插件端分流 slash / route；`/expand scenes`、`/expand beats`、`/reconcile` 和自然语言规划请求都会作为普通文本发送到 `/agent/chat`，由后端 Orchestrator 识别并调用对应子图。
+- Agent Chat 主流程不再由插件端分流 slash / route；`/expand scenes`、`/expand beats`、`/reconcile`、多章节写作和自然语言规划请求都会作为普通文本发送到 `/agent/chat`，由后端 Orchestrator 识别并调用对应受控工具。
 - 插件端已新增 `NovelForge Proposals` 面板，用于刷新 pending proposals、授权 accept actions、接受或拒绝。
 - Agent Chat 前端已支持用户模式 / 开发模式切换；开发模式会读取 `/trace/get`，可视化展示 Orchestrator workflow trace、request、retrieval、prompt、provider result、response 和原始 trace JSON。
 

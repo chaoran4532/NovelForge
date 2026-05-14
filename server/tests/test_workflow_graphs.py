@@ -391,6 +391,137 @@ def test_agent_orchestrator_low_confidence_falls_back_to_general_chat(tmp_path, 
         app.dependency_overrides.clear()
 
 
+def test_agent_orchestrator_multi_chapter_loop_creates_chapter_files(tmp_path, monkeypatch):
+    set_provider_outputs(
+        "not planner json",
+        {
+            "chapter_title": "第002章 星砂照夜",
+            "chapter_summary": "沈照沿着玄铁令的秘火痕迹追到旧钟楼，发现星砂罗盘第一次指向城外。",
+            "content": "# 第002章 星砂照夜\n\n沈照把玄铁令贴在掌心，秘火沿着旧纹亮起。",
+            "proposal_suggestions": [
+                {
+                    "proposal_type": "new_fact",
+                    "summary": "星砂罗盘指向城外",
+                    "rationale": "新章节补充了罗盘指向。",
+                    "risk_level": "medium",
+                    "payload": {"fact": "星砂罗盘指向城外"},
+                }
+            ],
+            "warnings": [],
+        },
+        {"status": "pass", "summary": "第002章审阅通过。", "warnings": [], "proposal_suggestions": []},
+        {
+            "chapter_title": "第003章 城外秘火",
+            "chapter_summary": "沈照与顾砚抵达城外废驿，确认秘火旧伤和玄铁令存在同源反应。",
+            "content": "# 第003章 城外秘火\n\n城外废驿的门半掩着，顾砚先一步按住剑柄。",
+            "proposal_suggestions": [],
+            "warnings": [],
+        },
+        {"status": "warning", "summary": "缺少第003章明确 beat，但连续性可接受。", "warnings": ["missing beat"], "proposal_suggestions": []},
+    )
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FakeWorkflowProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        content = '---\nnf_type: "draft_chunk"\nproject: "长夜"\nvolume: "第01卷"\nchapter: "第001章"\n---\n\n# 第001章\n\n沈照握住玄铁令。\n'
+        client.post(
+            "/sync/apply",
+            json={
+                "request_id": "multi-chapter-sync",
+                "files": [{"path": "05_正文/第01卷/第001章.md", "content": content, "content_hash": "hash-001"}],
+            },
+        )
+        payload = client.post(
+            "/agent/chat",
+            json={
+                "request_id": "multi-chapter",
+                "messages": [{"role": "user", "content": "请连续写两章"}],
+                "current_file": "05_正文/第01卷/第001章.md",
+                "active_file_content": content,
+                "active_file_hash": "hash-001",
+                "nearby_text": content,
+                "vault_files": ["05_正文/第01卷/第001章.md"],
+                "max_output_tokens": 1000,
+            },
+        ).json()
+
+        assert payload["status"] == "partial_success"
+        assert [action["target_path"] for action in payload["actions"]] == [
+            "05_正文/第01卷/第002章.md",
+            "05_正文/第01卷/第003章.md",
+        ]
+        assert all(action["type"] == "create_file" for action in payload["actions"])
+        assert 'nf_type: "draft_chunk"' in payload["actions"][0]["content"]
+        assert 'summary: "沈照沿着玄铁令的秘火痕迹追到旧钟楼，发现星砂罗盘第一次指向城外。"' in payload["actions"][0]["content"]
+        assert payload["proposal_suggestions"][0]["proposal_type"] == "new_fact"
+        assert "本会话始终允许" in payload["assistant_message"]
+        trace = json.loads((tmp_path / "traces" / "multi-chapter.json").read_text(encoding="utf-8"))
+        assert trace["selected_workflow"] == "multi_chapter_write"
+        assert len(trace["agent_loop"]["steps"]) >= 8
+        assert trace["agent_loop"]["steps"][0]["tool_name"] == "retrieve_context"
+        assert trace["agent_loop"]["final_decision"]["actions"] == 2
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_agent_orchestrator_multi_chapter_skips_existing_unknown_file(tmp_path, monkeypatch):
+    set_provider_outputs(
+        "not planner json",
+        {
+            "chapter_title": "第002章",
+            "chapter_summary": "第二章摘要。",
+            "content": "# 第002章\n\n第二章正文。",
+            "warnings": [],
+        },
+        {"status": "pass", "summary": "通过。", "warnings": [], "proposal_suggestions": []},
+        {
+            "chapter_title": "第003章",
+            "chapter_summary": "第三章摘要。",
+            "content": "# 第003章\n\n第三章正文。",
+            "warnings": [],
+        },
+        {"status": "pass", "summary": "通过。", "warnings": [], "proposal_suggestions": []},
+    )
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FakeWorkflowProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        content = "# 第001章\n\n第一章正文。"
+        client.post(
+            "/sync/apply",
+            json={
+                "request_id": "multi-skip-sync",
+                "files": [{"path": "05_正文/第01卷/第001章.md", "content": content, "content_hash": "hash-001"}],
+            },
+        )
+        payload = client.post(
+            "/agent/chat",
+            json={
+                "request_id": "multi-skip",
+                "messages": [{"role": "user", "content": "请连续写两章"}],
+                "current_file": "05_正文/第01卷/第001章.md",
+                "active_file_content": content,
+                "active_file_hash": "hash-001",
+                "nearby_text": content,
+                "vault_files": [
+                    "05_正文/第01卷/第001章.md",
+                    "05_正文/第01卷/第002章.md",
+                ],
+                "max_output_tokens": 1000,
+            },
+        ).json()
+
+        assert payload["status"] == "partial_success"
+        assert [action["target_path"] for action in payload["actions"]] == ["05_正文/第01卷/第003章.md"]
+        assert any("target file exists but full content was not provided" in warning for warning in payload["warnings"])
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_rewrite_endpoint_runs_langgraph_and_saves_trace(tmp_path, monkeypatch):
     FakeWorkflowProvider.text = "新句子"
     import novel_forge_server.main as main_module

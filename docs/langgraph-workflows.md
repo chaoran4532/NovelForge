@@ -68,7 +68,7 @@ graph TD;
 - **AgentChatGraph**：自由对话 Agent — RAG → prompt → LLM → action 解析。
 - **RewriteGraph**：选区改写 — prompt → LLM → patch_builder → response。
 - **ConsistencyCheckGraph**：事实一致性检查 — retrieve → LLM 冲突检测 → conflict report + proposals。
-- **AgentOrchestratorGraph**：Orchestrator 入口 — intake → planner → retrieve → route → subgraph。
+- **AgentOrchestratorGraph**：Orchestrator 入口 — intake → planner → retrieve → agent loop controller → tool executor → observe → should_continue。
 - **AgentRouterGraph**：兼容调试用轻量路由。
 
 ## ContinueWritingGraph
@@ -287,7 +287,7 @@ graph TD;
 
 ## AgentOrchestratorGraph
 
-Orchestrator 入口 — intake → planner → retrieve → route → subgraph。
+Orchestrator 入口 — intake → planner → retrieve → agent loop controller → tool executor → observe → should_continue。
 
 ```mermaid
 ---
@@ -300,22 +300,33 @@ graph TD;
 	request_intake(request_intake)
 	planner(planner)
 	retrieve_context(retrieve_context)
-	execute_route(execute_route)
+	agent_loop_controller(agent_loop_controller)
+	tool_executor(tool_executor)
+	observe(observe)
+	should_continue(should_continue)
 	response_builder(response_builder)
 	save_trace(save_trace)
 	error_response(error_response)
 	__end__([<p>__end__</p>]):::last
 	__start__ --> request_intake;
-	execute_route -.-> error_response;
-	execute_route -.-> response_builder;
+	agent_loop_controller -.-> error_response;
+	agent_loop_controller -.-> response_builder;
+	agent_loop_controller -.-> tool_executor;
+	observe -.-> error_response;
+	observe -.-> should_continue;
 	planner -.-> error_response;
 	planner -.-> retrieve_context;
 	request_intake -.-> error_response;
 	request_intake -.-> planner;
 	response_builder -.-> error_response;
 	response_builder -.-> save_trace;
+	retrieve_context -.-> agent_loop_controller;
 	retrieve_context -.-> error_response;
-	retrieve_context -.-> execute_route;
+	should_continue -.-> agent_loop_controller;
+	should_continue -.-> error_response;
+	should_continue -.-> response_builder;
+	tool_executor -.-> error_response;
+	tool_executor -.-> observe;
 	error_response --> __end__;
 	save_trace --> __end__;
 	classDef default fill:#f2f0ff,line-height:1.2

@@ -64,7 +64,7 @@ def load_subgraphs() -> list[tuple[str, str, GraphBuilder]]:
         ),
         (
             "AgentOrchestratorGraph",
-            "Orchestrator 入口 — intake → planner → retrieve → route → subgraph。",
+            "Orchestrator 入口 — intake → planner → retrieve → agent loop controller → tool executor → observe → should_continue。",
             build_agent_orchestrator_state_graph,
         ),
         (
