@@ -466,6 +466,72 @@ def test_agent_orchestrator_multi_chapter_loop_creates_chapter_files(tmp_path, m
         app.dependency_overrides.clear()
 
 
+def test_agent_orchestrator_multi_chapter_merges_ai_tell_warnings(tmp_path, monkeypatch):
+    ai_tell_content = "\n\n".join(
+        [
+            "沈照似乎听见风声。然而他没有回头，然而墙缝里的光仍在抖。",
+            "沈照似乎听见脚步。然而他握紧玄铁令，空气仿佛凝固。",
+            "沈照似乎听见低语。然而秘火照亮旧伤，空气仿佛凝固。",
+            "沈照似乎听见笑声。然而暗门终于打开，空气仿佛凝固。",
+        ]
+    )
+    set_provider_outputs(
+        {
+            "target_workflow": "multi_chapter_write",
+            "user_prompt": "请写下一章",
+            "summary": "我识别为多章节写作。",
+            "confidence": 0.9,
+            "task_plan": {"primary_task": "multi_chapter_write", "budget": {"max_chapters": 1}},
+            "warnings": [],
+        },
+        {
+            "chapter_title": "第002章 暗门风声",
+            "chapter_summary": "沈照发现暗门后的异常风声。",
+            "content": f"# 第002章 暗门风声\n\n{ai_tell_content}",
+            "proposal_suggestions": [],
+            "warnings": [],
+        },
+        {"status": "pass", "summary": "第002章审阅通过。", "warnings": [], "proposal_suggestions": []},
+    )
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FakeWorkflowProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        content = '---\nnf_type: "draft_chunk"\nproject: "长夜"\nvolume: "第01卷"\nchapter: "第001章"\n---\n\n# 第001章\n\n沈照握住玄铁令。\n'
+        client.post(
+            "/sync/apply",
+            json={
+                "request_id": "multi-ai-tell-sync",
+                "files": [{"path": "05_正文/第01卷/第001章.md", "content": content, "content_hash": "hash-001"}],
+            },
+        )
+        payload = client.post(
+            "/agent/chat",
+            json={
+                "request_id": "multi-ai-tell",
+                "messages": [{"role": "user", "content": "请写下一章"}],
+                "current_file": "05_正文/第01卷/第001章.md",
+                "active_file_content": content,
+                "active_file_hash": "hash-001",
+                "nearby_text": content,
+                "vault_files": ["05_正文/第01卷/第001章.md"],
+                "max_output_tokens": 1000,
+            },
+        ).json()
+
+        assert payload["status"] == "partial_success"
+        assert payload["actions"][0]["risk"] == "high"
+        assert any("AI 腔检测" in warning for warning in payload["warnings"])
+        trace = json.loads((tmp_path / "traces" / "multi-ai-tell.json").read_text(encoding="utf-8"))
+        review_steps = [step for step in trace["agent_loop"]["steps"] if step["tool_name"] == "review_chapter"]
+        assert review_steps
+        assert review_steps[0]["observation"]["ai_tell_findings"]
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_agent_orchestrator_multi_chapter_skips_existing_unknown_file(tmp_path, monkeypatch):
     set_provider_outputs(
         "not planner json",

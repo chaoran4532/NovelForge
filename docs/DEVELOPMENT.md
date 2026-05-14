@@ -325,7 +325,7 @@ cd server && uv run python scripts/generate_langgraph_mermaid.py
 - 在章节目标或场景规划文件正文中写入 `[[主角]]` 后同步，SQLite 中是否出现 `wikilink_mention` 来源的 `involves_entity` planning edge。
 - 调用 `/retrieve/planning-context` 是否能从正文 `draft_chunk` 返回 scene beat、场景列表、章节目标、卷纲、系列大纲等上游 assets；场景列表文件不需要维护 `scene` frontmatter。
 - 调用 `/retrieve/context` 是否能返回 packed context、可解释 rerank reasons，并在 embedding 不可用时降级为 Planning Asset + FTS + graph。
-- `/generate mode=continue` trace 是否包含 `planning_constraints`，Writer / Planning Reviewer prompt 是否能看到章节目标、场景列表和 scene beat 约束。
+- `/generate mode=continue` trace 是否包含 `chapter_runtime`、`planning_constraints` 和 AI 腔 deterministic findings，Writer / Planning Reviewer prompt 是否能看到章节目标、场景列表、scene beat 约束和文风规则。
 - 使用 `Obsidian_test` 偏离样例时，`/generate mode=continue` 是否返回 `planning_deviation` 类型的 `proposal_suggestions`，且持久化为 pending proposal，但不直接写 vault。
 - Agent Chat 输入 `/expand scenes` 是否只调用 `/agent/chat`，并由后端 Orchestrator 进入 planning expand 后把返回 actions 渲染成工具卡片。
 - Agent Chat 输入 `/expand beats` 是否只调用 `/agent/chat`，并由后端 Orchestrator 进入 `scene_list_to_beats` 后生成 scene beat 写入卡片。

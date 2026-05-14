@@ -4,6 +4,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from .ai_tells import analyze_ai_tells
 from .patches import build_patch
 from .prompts import build_continue_prompt, format_planning_constraints
 from .providers.base import GenerationProvider, ProviderResult
@@ -19,6 +20,7 @@ from .schemas import (
     TokenUsage,
 )
 from .trace_store import TraceStore
+from .workflows.runtime import route_on_error
 
 
 MAX_RETRY_COUNT = 1
@@ -35,7 +37,10 @@ class ContinueWritingState(TypedDict, total=False):
     retrieval_request: RetrieveContextRequest
     retrieval_context: RetrieveContextResponse
     linked_entities: list[dict[str, Any]]
+    chapter_intent: dict[str, Any]
+    context_package: dict[str, Any]
     planning_constraints: list[dict[str, Any]]
+    rule_stack: dict[str, Any]
     writer_prompt: list[dict[str, str]]
     writer_result: ProviderResult
     retry_count: int
@@ -91,7 +96,10 @@ def build_continue_writing_state_graph():
     builder.add_node("request_planner", request_planner_node)
     builder.add_node("retrieve_context", retrieve_context_node)
     builder.add_node("entity_linking", entity_linking_node)
+    builder.add_node("chapter_intent", chapter_intent_node)
+    builder.add_node("context_composer", context_composer_node)
     builder.add_node("planning_constraints", planning_constraints_node)
+    builder.add_node("rule_stack_builder", rule_stack_builder_node)
     builder.add_node("writer", writer_node)
     builder.add_node("patch_builder", patch_builder_node)
     builder.add_node("enhanced_reviewer", enhanced_reviewer_node)
@@ -108,10 +116,25 @@ def build_continue_writing_state_graph():
         route_after_retrieve_context,
         {"error_response": "error_response", "entity_linking": "entity_linking"},
     )
-    builder.add_edge("entity_linking", "planning_constraints")
+    builder.add_edge("entity_linking", "chapter_intent")
+    builder.add_conditional_edges(
+        "chapter_intent",
+        lambda state: route_on_error(state, "context_composer"),
+        {"context_composer": "context_composer", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "context_composer",
+        lambda state: route_on_error(state, "planning_constraints"),
+        {"planning_constraints": "planning_constraints", "error_response": "error_response"},
+    )
     builder.add_conditional_edges(
         "planning_constraints",
         route_after_planning_constraints,
+        {"error_response": "error_response", "rule_stack_builder": "rule_stack_builder"},
+    )
+    builder.add_conditional_edges(
+        "rule_stack_builder",
+        route_after_rule_stack_builder,
         {"error_response": "error_response", "writer": "writer"},
     )
     builder.add_conditional_edges(
@@ -169,19 +192,61 @@ async def retrieve_context_node(state: ContinueWritingState) -> dict[str, Any]:
     }
 
 
+def chapter_intent_node(state: ContinueWritingState) -> dict[str, Any]:
+    try:
+        chapter_intent = build_chapter_intent(
+            state["request"],
+            state["request_plan"],
+            state["retrieval_context"],
+        )
+    except Exception as exc:
+        return {"error": exc}
+    return {"chapter_intent": chapter_intent}
+
+
+def context_composer_node(state: ContinueWritingState) -> dict[str, Any]:
+    try:
+        context_package = build_context_package(
+            state["request"],
+            state["retrieval_context"],
+            state.get("linked_entities") or [],
+            state["chapter_intent"],
+        )
+    except Exception as exc:
+        return {"error": exc}
+    return {"context_package": context_package}
+
+
 def planning_constraints_node(state: ContinueWritingState) -> dict[str, Any]:
     try:
         planning_constraints = build_planning_constraints(state["retrieval_context"])
-        writer_prompt = build_continue_prompt(
-            state["request"],
-            state["retrieval_context"],
-            state["request_plan"],
-            planning_constraints,
-        )
     except Exception as exc:
         return {"error": exc}
     return {
         "planning_constraints": planning_constraints,
+    }
+
+
+def rule_stack_builder_node(state: ContinueWritingState) -> dict[str, Any]:
+    try:
+        rule_stack = build_rule_stack(
+            state["request"],
+            state["planning_constraints"],
+            state["chapter_intent"],
+        )
+        writer_prompt = build_continue_prompt(
+            state["request"],
+            state["retrieval_context"],
+            state["request_plan"],
+            state["planning_constraints"],
+            state["chapter_intent"],
+            state["context_package"],
+            rule_stack,
+        )
+    except Exception as exc:
+        return {"error": exc}
+    return {
+        "rule_stack": rule_stack,
         "writer_prompt": writer_prompt,
     }
 
@@ -217,9 +282,14 @@ def _build_retry_note(state: ContinueWritingState) -> str:
                 parts.append(f"  - {w}")
     if deterministic:
         fail_findings = [f for f in deterministic if f.get("severity") == "fail"]
+        ai_tell_findings = [f for f in deterministic if str(f.get("code", "")).startswith("ai_tell_")]
         if fail_findings:
             parts.append("确定性检查问题：")
             for f in fail_findings:
+                parts.append(f"  - {f.get('message', f.get('code', ''))}")
+        if ai_tell_findings:
+            parts.append("AI 腔检测建议：")
+            for f in ai_tell_findings[:5]:
                 parts.append(f"  - {f.get('message', f.get('code', ''))}")
     return "\n".join(parts) if parts else "\n\n[修订请求] 请根据 reviewer 反馈修正上一版内容。"
 
@@ -238,6 +308,9 @@ def patch_builder_node(state: ContinueWritingState) -> dict[str, Any]:
             state["request"],
             state["retrieval_context"],
             state["planning_constraints"],
+            state["chapter_intent"],
+            state["context_package"],
+            state["rule_stack"],
             state["linked_entities"],
             generated_text,
             patch,
@@ -259,9 +332,14 @@ async def enhanced_reviewer_node(state: ContinueWritingState) -> dict[str, Any]:
             model=state["model"],
             max_output_tokens=1200,
         )
+        planning_review = parse_planning_review(
+            reviewer_result.text,
+            state.get("deterministic_findings") or [],
+            state["retrieval_context"],
+        )
     except Exception as exc:
         return {"error": exc}
-    return {"reviewer_result": reviewer_result}
+    return {"reviewer_result": reviewer_result, "planning_review": planning_review}
 
 
 def auto_linker_node(state: ContinueWritingState) -> dict[str, Any]:
@@ -341,11 +419,20 @@ def route_after_patch_safety(state: ContinueWritingState) -> str:
 
 def response_builder_node(state: ContinueWritingState) -> dict[str, Any]:
     try:
-        planning_review = parse_planning_review(
-            state["reviewer_result"].text,
-            (state.get("deterministic_findings") or []) + (state.get("patch_safety_findings") or []),
-            state["retrieval_context"],
-        )
+        base_findings = state.get("deterministic_findings") or []
+        patch_findings = state.get("patch_safety_findings") or []
+        if patch_findings:
+            planning_review = parse_planning_review(
+                state["reviewer_result"].text,
+                base_findings + patch_findings,
+                state["retrieval_context"],
+            )
+        else:
+            planning_review = state.get("planning_review") or parse_planning_review(
+                state["reviewer_result"].text,
+                base_findings,
+                state["retrieval_context"],
+            )
         linked_text = state.get("auto_linked_text") or state["writer_result"].text
         response_patch = patch_for_review(state["patch"], planning_review)
         if linked_text != state["writer_result"].text:
@@ -437,6 +524,12 @@ def _extract_linked_entities(retrieval_context: RetrieveContextResponse) -> list
 def route_after_planning_constraints(state: ContinueWritingState) -> str:
     if state.get("error"):
         return "error_response"
+    return "rule_stack_builder"
+
+
+def route_after_rule_stack_builder(state: ContinueWritingState) -> str:
+    if state.get("error"):
+        return "error_response"
     return "writer"
 
 
@@ -457,7 +550,7 @@ def route_after_reviewer(state: ContinueWritingState) -> str:
         return "error_response"
     planning_review = state.get("planning_review")
     retry_count = state.get("retry_count", 0)
-    if planning_review and planning_review.status == "fail" and retry_count < MAX_RETRY_COUNT:
+    if planning_review and planning_review.status == "fail" and retry_count <= MAX_RETRY_COUNT:
         return "writer"
     return "auto_linker"
 
@@ -481,7 +574,10 @@ def build_trace_payload(state: ContinueWritingState) -> dict[str, Any]:
             "Request Planner",
             "Retrieve Context",
             "Entity Linking",
+            "Chapter Intent",
+            "Context Composer",
             "Planning Constraints",
+            "Rule Stack Builder",
             "Writer",
             "Patch Builder",
             "Enhanced Reviewer",
@@ -493,6 +589,11 @@ def build_trace_payload(state: ContinueWritingState) -> dict[str, Any]:
         "retrieval": {
             "request": retrieval_request.model_dump() if retrieval_request else None,
             "response": retrieval_context.model_dump() if retrieval_context else None,
+        },
+        "chapter_runtime": {
+            "chapter_intent": state.get("chapter_intent"),
+            "context_package": state.get("context_package"),
+            "rule_stack": state.get("rule_stack"),
         },
         "planning_constraints": state.get("planning_constraints", []),
         "writer": {
@@ -561,6 +662,88 @@ def build_retrieval_request(request: GenerationRequest, request_plan: dict[str, 
         max_context_chars=10000,
         include_debug=True,
     )
+
+
+def build_chapter_intent(
+    request: GenerationRequest,
+    request_plan: dict[str, Any],
+    retrieval_context: RetrieveContextResponse,
+) -> dict[str, Any]:
+    user_goal = request.user_prompt.strip()
+    planning_goal = first_non_empty(
+        [
+            asset.summary or asset.title
+            for asset in retrieval_context.planning_assets
+            if asset.asset_type in {"chapter_goal", "chapter_outline", "scene_list", "scene_beat", "beat"}
+        ]
+    )
+    goal = user_goal or planning_goal or "基于当前正文和检索上下文自然续写当前章节。"
+    must_keep = [
+        item
+        for item in [
+            request.current_file,
+            *[
+                f"{asset.title} ({asset.file_path})"
+                for asset in retrieval_context.planning_assets[:4]
+                if asset.title or asset.file_path
+            ],
+        ]
+        if item
+    ][:5]
+    return {
+        "goal": clamp_whitespace(goal)[:240],
+        "query": request_plan.get("query"),
+        "must_keep": must_keep,
+        "must_avoid": [
+            "不要把未确认的新设定写成既定事实。",
+            "不要静默覆盖已检索到的人物状态、时间线或规划目标。",
+            "不要用解释性前缀或总结性旁白替代正文推进。",
+        ],
+        "style_focus": [
+            "中文网文正文节奏，优先动作、对话、感官细节。",
+            "避免段落长度过度均匀、模糊套话、公式化转折和连续同构句。",
+        ],
+    }
+
+
+def build_context_package(
+    request: GenerationRequest,
+    retrieval_context: RetrieveContextResponse,
+    linked_entities: list[dict[str, Any]],
+    chapter_intent: dict[str, Any],
+) -> dict[str, Any]:
+    selected_context: list[dict[str, str]] = []
+    for asset in retrieval_context.planning_assets[:6]:
+        selected_context.append(
+            {
+                "source": asset.file_path,
+                "reason": f"planning_asset:{asset.asset_type}",
+                "excerpt": clamp_whitespace(asset.summary or asset.title or "")[:240],
+            }
+        )
+    for hit in retrieval_context.hits[:6]:
+        selected_context.append(
+            {
+                "source": hit.file_path,
+                "reason": ",".join(hit.sources) if hit.sources else "retrieval_hit",
+                "excerpt": clamp_whitespace(hit.snippet)[:240],
+            }
+        )
+    if request.nearby_text:
+        selected_context.append(
+            {
+                "source": request.current_file,
+                "reason": "cursor_nearby_text",
+                "excerpt": clamp_whitespace(request.nearby_text)[-240:],
+            }
+        )
+    entity_names = [str(entity.get("name")) for entity in linked_entities[:8] if entity.get("name")]
+    return {
+        "goal": chapter_intent.get("goal"),
+        "selected_context": selected_context[:12],
+        "linked_entities": entity_names,
+        "warnings": retrieval_context.warnings,
+    }
 
 
 CONSTRAINT_PRIORITY = {
@@ -645,6 +828,33 @@ def build_planning_constraints(retrieval_context: RetrieveContextResponse) -> li
     return constraints[:20]
 
 
+def build_rule_stack(
+    request: GenerationRequest,
+    planning_constraints: list[dict[str, Any]],
+    chapter_intent: dict[str, Any],
+) -> dict[str, Any]:
+    planning_rules = []
+    for item in planning_constraints[:6]:
+        title = item.get("title") or item.get("file_path") or item.get("asset_type") or "planning"
+        summary = clamp_whitespace(str(item.get("summary") or ""))
+        planning_rules.append(f"{title}: {summary}" if summary else str(title))
+    return {
+        "hard_rules": [
+            "只输出可直接进入正文的内容。",
+            "尊重作者当前文件和光标位置，不更改目标文件。",
+            "新事实、新关系和规划偏离必须通过 reviewer/proposal 暴露，不得静默固化。",
+        ],
+        "planning_rules": planning_rules,
+        "user_rules": [request.user_prompt.strip()] if request.user_prompt.strip() else [],
+        "style_rules": [
+            "减少抽象总结和报告式判断。",
+            "少用似乎、仿佛、某种意义上等模糊套话。",
+            "避免段落同长、连续同开头句和公式化转折词。",
+            *[str(item) for item in chapter_intent.get("style_focus", [])[:3]],
+        ],
+    }
+
+
 def deterministic_review(
     request: GenerationRequest,
     generated_text: str,
@@ -661,6 +871,7 @@ def deterministic_review(
         findings.append(
             finding("warning", "explanatory_prefix", "Writer output appears to include explanatory framing.")
         )
+    findings.extend(analyze_ai_tells(generated_text))
     link_count = generated_text.count("[[")
     cjk_chars = len(re.findall(r"[\u4e00-\u9fff]", generated_text))
     if link_count >= 4 and (cjk_chars == 0 or link_count / max(cjk_chars, 1) > 0.025):
@@ -696,6 +907,9 @@ def build_enhanced_reviewer_prompt(
     request: GenerationRequest,
     retrieval_context: RetrieveContextResponse,
     planning_constraints: list[dict[str, Any]],
+    chapter_intent: dict[str, Any],
+    context_package: dict[str, Any],
+    rule_stack: dict[str, Any],
     linked_entities: list[dict[str, Any]],
     generated_text: str,
     patch: Patch,
@@ -716,6 +930,9 @@ Author request: {request.user_prompt.strip() or "(none)"}
 
 Writing constraints (planning alignment):
 {format_planning_constraints(planning_constraints)}
+
+Chapter runtime contract:
+{json.dumps({"chapter_intent": chapter_intent, "context_package": context_package, "rule_stack": rule_stack}, ensure_ascii=False)}
 
 Linked entities:
 {entity_list}
@@ -738,11 +955,12 @@ Deterministic reviewer findings:
 Three checks:
 1. Planning alignment: does the text deviate from chapter_goal / scene_list / scene_beat.
 2. Grounding: can the continuation be grounded in the retrieved context. Only flag as issue when clearly fabricating confirmed facts.
-3. Consistency: contradictions with existing lore, character relationships, timeline. List in consistency_issues.
+    3. Consistency: contradictions with existing lore, character relationships, timeline. List in consistency_issues.
+    4. AI-tell / web-novel naturalness: review deterministic AI-tell findings and flag only concrete prose-quality residue, not personal taste.
 
 Judgment:
 - pass: all three checks pass, auto-apply.
-- warning: minor issues, auto-apply with warnings.
+- warning: minor issues, including AI-tell residue that can be polished after applying, auto-apply with warnings.
 - fail: serious issues (fact conflicts, fabrication, unacceptable planning deviation), should not auto-apply.
 - If deviation is potentially valuable, return planning_deviation proposal. If new facts are supplemented, return new_fact or new_relation proposal."""
     return [
@@ -943,6 +1161,13 @@ def string_list(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
     return [str(item) for item in value if item is not None]
+
+
+def first_non_empty(values: list[str | None]) -> str | None:
+    for value in values:
+        if value and str(value).strip():
+            return str(value).strip()
+    return None
 
 
 def starts_with_explanatory_prefix(text: str) -> bool:

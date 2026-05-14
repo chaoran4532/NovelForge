@@ -118,10 +118,13 @@ graph TD;
     request_planner(request_planner<br/>构建 intent + query)
     retrieve_context(retrieve_context<br/>HybridRetriever)
     entity_linking(entity_linking<br/>提取链接实体)
+    chapter_intent(chapter_intent<br/>生成章节运行时目标)
+    context_composer(context_composer<br/>压缩选入上下文)
     planning_constraints(planning_constraints<br/>构建优先级约束)
+    rule_stack_builder(rule_stack_builder<br/>整理硬规则/规划/文风规则)
     writer(writer<br/>LLM 生成正文)
-    patch_builder(patch_builder<br/>构建 Patch + 确定性检查)
-    enhanced_reviewer(enhanced_reviewer<br/>LLM 三项检查:<br/>规划对齐 + Grounding + 一致性)
+    patch_builder(patch_builder<br/>构建 Patch + 确定性检查 + AI 腔检测)
+    enhanced_reviewer(enhanced_reviewer<br/>LLM 四项检查:<br/>规划对齐 + Grounding + 一致性 + AI 腔)
     auto_linker(auto_linker<br/>规则: [[wikilinks]] ≤3个)
     patch_safety(patch_safety<br/>规则: 补丁安全检查)
     response_builder(response_builder<br/>组装 GenerationResponse)
@@ -130,8 +133,11 @@ graph TD;
     __start__ --> request_planner
     request_planner --> retrieve_context
     retrieve_context --> entity_linking
-    entity_linking --> planning_constraints
-    planning_constraints --> writer
+    entity_linking --> chapter_intent
+    chapter_intent --> context_composer
+    context_composer --> planning_constraints
+    planning_constraints --> rule_stack_builder
+    rule_stack_builder --> writer
     writer --> patch_builder
     patch_builder --> enhanced_reviewer
     
@@ -142,6 +148,9 @@ graph TD;
     patch_safety --> response_builder
     response_builder --> save_trace
     
+    style chapter_intent fill:#e6ffe6,stroke:#33cc33
+    style context_composer fill:#e6ffe6,stroke:#33cc33
+    style rule_stack_builder fill:#e6ffe6,stroke:#33cc33
     style enhanced_reviewer fill:#ffe6cc,stroke:#ff8c00
     style writer fill:#e6f0ff,stroke:#4d94ff
     style auto_linker fill:#e6ffe6,stroke:#33cc33
@@ -149,8 +158,9 @@ graph TD;
 ```
 
 **关键非线性**：
-- `enhanced_reviewer` fail → 回流到 `writer`（最多 1 次重写），附带 reviewer feedback
-- `entity_linking` / `auto_linker` / `patch_safety` 为规则节点，无 LLM 开销
+- `enhanced_reviewer` fail → 回流到 `writer`（最多 1 次重写），附带 reviewer feedback 和 AI 腔检测建议
+- `chapter_intent` / `context_composer` / `rule_stack_builder` 将本章目标、选入上下文和硬规则写入 trace，供 Writer / Reviewer 共用
+- `entity_linking` / `auto_linker` / `patch_safety` / AI 腔检测为规则节点，无 LLM 开销
 
 ## PlanningWorkflowGraph（分支拓扑）
 
@@ -248,8 +258,9 @@ User Request
     │                       │       └──→ ContinueWritingGraph
     │                       │               │
     │                       │               ├── entity_linking (规则)
+    │                       │               ├── chapter_intent / context_composer / rule_stack_builder (规则)
     │                       │               ├── writer (LLM)
-    │                       │               ├── enhanced_reviewer (LLM) ──→ fail → writer (重试)
+    │                       │               ├── enhanced_reviewer (LLM + AI 腔 warnings) ──→ fail → writer (重试)
     │                       │               ├── auto_linker (规则)
     │                       │               └── patch_safety (规则)
     │                       │

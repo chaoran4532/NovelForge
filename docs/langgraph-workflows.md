@@ -63,7 +63,7 @@ graph TD;
 
 ## Subgraph List
 
-- **ContinueWritingGraph**：续写正文 — entity_linking → constraints → writer → enhanced_reviewer → [retry?] → auto_linker → patch_safety。
+- **ContinueWritingGraph**：续写正文 — entity_linking → chapter_intent → context_composer → constraints → rule_stack → writer → enhanced_reviewer/AI 腔质量闸 → [retry?] → auto_linker → patch_safety。
 - **PlanningWorkflowGraph**：规划扩展 / 对齐 — 按 workflow+mode 分支到 c2s / s2b / reconcile，含 planning_reviewer + revision loop。
 - **AgentChatGraph**：自由对话 Agent — RAG → prompt → LLM → action 解析。
 - **RewriteGraph**：选区改写 — prompt → LLM → patch_builder → response。
@@ -73,7 +73,7 @@ graph TD;
 
 ## ContinueWritingGraph
 
-续写正文 — entity_linking → constraints → writer → enhanced_reviewer → [retry?] → auto_linker → patch_safety。
+续写正文 — entity_linking → chapter_intent → context_composer → constraints → rule_stack → writer → enhanced_reviewer/AI 腔质量闸 → [retry?] → auto_linker → patch_safety。
 
 ```mermaid
 ---
@@ -86,7 +86,10 @@ graph TD;
 	request_planner(request_planner)
 	retrieve_context(retrieve_context)
 	entity_linking(entity_linking)
+	chapter_intent(chapter_intent)
+	context_composer(context_composer)
 	planning_constraints(planning_constraints)
+	rule_stack_builder(rule_stack_builder)
 	writer(writer)
 	patch_builder(patch_builder)
 	enhanced_reviewer(enhanced_reviewer)
@@ -98,21 +101,27 @@ graph TD;
 	__end__([<p>__end__</p>]):::last
 	__start__ --> request_planner;
 	auto_linker --> patch_safety;
+	chapter_intent -.-> context_composer;
+	chapter_intent -.-> error_response;
+	context_composer -.-> error_response;
+	context_composer -.-> planning_constraints;
 	enhanced_reviewer -.-> auto_linker;
 	enhanced_reviewer -.-> error_response;
 	enhanced_reviewer -.-> writer;
-	entity_linking --> planning_constraints;
+	entity_linking --> chapter_intent;
 	patch_builder -.-> enhanced_reviewer;
 	patch_builder -.-> error_response;
 	patch_safety -.-> error_response;
 	patch_safety -.-> response_builder;
 	planning_constraints -.-> error_response;
-	planning_constraints -.-> writer;
+	planning_constraints -.-> rule_stack_builder;
 	request_planner --> retrieve_context;
 	response_builder -.-> error_response;
 	response_builder -.-> save_trace;
 	retrieve_context -.-> entity_linking;
 	retrieve_context -.-> error_response;
+	rule_stack_builder -.-> error_response;
+	rule_stack_builder -.-> writer;
 	writer -.-> error_response;
 	writer -.-> patch_builder;
 	error_response --> __end__;

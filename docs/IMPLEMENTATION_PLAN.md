@@ -31,10 +31,12 @@ LangGraph Foundation：统一内部 runtime，并迁移 Agent Orchestrator、pla
 - `AgentChatGraph`：作为 Orchestrator 的普通聊天子图，每轮自动注入 Hybrid RAG packed context，并在 trace 中保存 retrieval context 和 prompt。
 - `/planning/expand`：LangGraph `PlanningWorkflowGraph` 版规划扩展 workflow，支持 `chapter_to_scene_list` 和 `scene_list_to_beats`，返回待授权 `AgentFileAction`。
 - `/planning/reconcile`：LangGraph `PlanningWorkflowGraph` 版规划 reconcile workflow，对比正文与上游规划，返回规划文件 action 或 `planning_deviation` suggestion。
-- `/generate mode=continue`：已接入 LangGraph 版 ContinueWritingGraph，执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
+- `/generate mode=continue`：已接入 LangGraph 版 ContinueWritingGraph，执行 Request Planner、Retrieve Context、Chapter Intent、Context Composer、Planning Constraints、Rule Stack、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
 - `/rewrite`：已接入 LangGraph `RewriteGraph`，保持原 `GenerationResponse` 与 patch 行为。
 - Planning Constraints：从 Hybrid RAG 的 planning assets 和 top hits 中提取章节目标、场景列表、scene beat 等结构化约束，并单独注入 Writer / Planning Reviewer prompt。
-- Planning Reviewer：确定性检查 + 同模型轻量 JSON reviewer；`warning` 保持 `patch.auto_apply=true`，`fail` 或非法 JSON 返回 `partial_success` 且 `patch.auto_apply=false`。
+- Chapter Runtime Contract：续写前生成 `chapter_intent`、`context_package` 和 `rule_stack`，将本章目标、选入上下文、硬规则、规划规则和文风规则同时注入 Writer / Reviewer，并写入 trace。
+- AI 腔质量闸：新增规则型检测，覆盖段落等长、模糊套话、公式化转折、连续同构句、报告式总结和高疲劳词；第一版只作为 warning / info，不阻止 patch 授权。
+- Planning Reviewer：确定性检查 + AI 腔检测 + 同模型轻量 JSON reviewer；`warning` 保持 `patch.auto_apply=true`，`fail` 或非法 JSON 返回 `partial_success` 且 `patch.auto_apply=false`。
 - `proposal_suggestions`：已可持久化到 SQLite `proposals` 表，支持 `planning_deviation`、`planning_asset_update`、`new_entity`、`new_alias`、`new_fact`、`new_relation`。
 - `/proposals/list`、`/proposals/accept`、`/proposals/reject`：待确认 proposal 列表、接纳和拒绝接口；accept 不直接写 vault。
 - 中文关键词：同步时生成 2/3 字 n-gram 增强 token，可命中 `秘火`、`玄铁令` 等连续中文短词。
@@ -128,11 +130,11 @@ LangGraph Foundation：统一内部 runtime，并迁移 Agent Orchestrator、pla
 | 架构目标 | 当前状态 |
 | --- | --- |
 | `/generate continue` 接入 ContinueWritingGraph | 已实现，使用 LangGraph `StateGraph` 执行 |
-| Writer prompt 注入 RAG / planning context | 已实现，包含 packed context、planning constraints、planning assets、top hits、当前文件和附近正文 |
-| Planning Reviewer | 已实现，确定性检查 + 同模型 JSON reviewer |
+| Writer prompt 注入 RAG / planning context | 已实现，包含 packed context、chapter runtime contract、planning constraints、planning assets、top hits、当前文件和附近正文 |
+| Planning Reviewer | 已实现，确定性检查 + AI 腔检测 + 同模型 JSON reviewer |
 | `pass` / `warning` / `fail` 行为 | 已实现，fail 或非法 JSON 返回 `partial_success` 且禁用 auto apply |
-| trace 可审计 | 已实现，记录 LangGraph runner、request、retrieval、writer、reviewer、patch、final response |
-| Obsidian_test 覆盖 | 已实现，测试同步样例库并断言 trace 中包含 planning evidence、Hybrid RAG context 和 reviewer 结果 |
+| trace 可审计 | 已实现，记录 LangGraph runner、request、retrieval、chapter runtime contract、writer、reviewer、patch、final response |
+| Obsidian_test 覆盖 | 已实现，测试同步样例库并断言 trace 中包含 planning evidence、Hybrid RAG context、AI 腔 findings 和 reviewer 结果 |
 
 ## 步骤 9 验收对照
 
@@ -140,7 +142,7 @@ LangGraph Foundation：统一内部 runtime，并迁移 Agent Orchestrator、pla
 | --- | --- |
 | 章节目标 / 场景 / beat 直接约束正文生成 | 已实现，ContinueWritingGraph 提取 `planning_constraints` 并注入 Writer prompt |
 | Planning Reviewer 检查段落是否偏离规划 | 已实现，Reviewer prompt 明确检查 chapter_goal、scene_list / scene 和 scene_beat |
-| trace 记录上游规划证据 | 已实现，trace 记录 retrieval response、`planning_constraints`、reviewer prompt 和 planning review |
+| trace 记录上游规划证据 | 已实现，trace 记录 retrieval response、`chapter_intent`、`context_package`、`rule_stack`、`planning_constraints`、reviewer prompt 和 planning review |
 | 正文偏离规划 warning / proposal 入口 | 已实现，`planning_deviation` suggestion 现在会进入步骤 11 的 pending proposal 存储 |
 | Obsidian_test 覆盖 | 已实现，样例 beat 包含偏离约束，并有集成测试断言 planning constraints 与 proposal suggestion |
 
@@ -221,5 +223,5 @@ cd plugin && npm run build
 
 结果：
 
-- 后端测试：`64 passed, 1 skipped`。
+- 后端测试：`76 passed, 1 skipped`。
 - 插件构建：TypeScript 检查和 esbuild production build 成功。

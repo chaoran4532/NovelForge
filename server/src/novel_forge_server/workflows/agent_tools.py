@@ -4,6 +4,7 @@ from pathlib import PurePosixPath
 from typing import Any
 from uuid import uuid4
 
+from novel_forge_server.ai_tells import ai_tell_messages, analyze_ai_tells
 from novel_forge_server.schemas import AgentChatRequest, AgentFileAction, ProposalSuggestion, RetrieveContextResponse
 
 from .runtime import load_json_object
@@ -203,6 +204,7 @@ RAG / planning context：
 - 延续当前作品语气、人物状态、信息递进和章节节奏。
 - 优先服从检索到的 chapter_goal、scene_list、scene_beat、卷纲、世界观和人物弧光。
 - 如果缺少目标章节规划，也要合理续写，但在 warnings 中说明规划缺口。
+- 避免 AI 腔：少用抽象总结和报告式判断，少用“似乎/仿佛/某种意义上”等模糊套话，避免段落同长和连续同构句。
 - 不要声称已写入文件；这里只生成正文内容。"""
     return [
         {"role": "system", "content": "你是 NovelForge 的受控章节写作工具，只输出有效 JSON。"},
@@ -243,8 +245,9 @@ def build_review_chapter_prompt(
     chapter: dict[str, Any],
     draft: dict[str, Any],
     retrieval_context: RetrieveContextResponse | None,
+    ai_tell_findings: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
-    content = f"""你是 NovelForge 的章节审阅工具。检查章节草稿的规划对齐、事实 grounding、连续性、人物状态和章节边界。
+    content = f"""你是 NovelForge 的章节审阅工具。检查章节草稿的规划对齐、事实 grounding、连续性、人物状态、章节边界和 AI 腔/网文化自然度。
 
 只返回 JSON 对象，不要输出 Markdown 代码块。JSON schema:
 {{
@@ -267,9 +270,12 @@ def build_review_chapter_prompt(
 RAG / planning context：
 {retrieval_context.packed_context if retrieval_context and retrieval_context.packed_context else "(未检索到)"}
 
+AI 腔确定性检测：
+{json.dumps(ai_tell_findings or [], ensure_ascii=False)}
+
 审阅规则：
 - 严重事实冲突、明显时间线错误、严重偏离已确认规划 → fail。
-- 轻微缺少规划证据、可接受的新信息、需要作者确认的新事实 → warning，并返回 proposal_suggestions。
+- 轻微缺少规划证据、可接受的新信息、需要作者确认的新事实、可后续润色的 AI 腔问题 → warning，并返回 proposal_suggestions。
 - 没有明确问题 → pass。"""
     return [
         {"role": "system", "content": "你是 NovelForge 的受控章节审阅工具，只输出有效 JSON。"},
@@ -300,6 +306,40 @@ def parse_review_chapter_result(raw_text: str) -> dict[str, Any]:
         "proposal_suggestions": parse_proposal_suggestions(payload.get("proposal_suggestions"), warnings),
         "raw": payload,
     }
+
+
+def merge_ai_tell_review_findings(review: dict[str, Any], ai_tell_findings: list[dict[str, Any]]) -> dict[str, Any]:
+    if not ai_tell_findings:
+        return review
+    warnings = [*string_list(review.get("warnings")), *ai_tell_messages(ai_tell_findings)]
+    status = review.get("status", "warning")
+    if status == "pass" and any(item.get("severity") == "warning" for item in ai_tell_findings):
+        status = "warning"
+    raw = review.get("raw")
+    if isinstance(raw, dict):
+        raw = {**raw, "ai_tell_findings": ai_tell_findings}
+    return {
+        **review,
+        "status": status,
+        "warnings": dedupe_preserve_order(warnings),
+        "raw": raw,
+    }
+
+
+def string_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value if item is not None]
+
+
+def dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen = set()
+    output = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            output.append(item)
+    return output
 
 
 def build_chapter_file_action(

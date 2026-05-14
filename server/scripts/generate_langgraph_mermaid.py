@@ -39,7 +39,7 @@ def load_subgraphs() -> list[tuple[str, str, GraphBuilder]]:
     return [
         (
             "ContinueWritingGraph",
-            "续写正文 — entity_linking → constraints → writer → enhanced_reviewer → [retry?] → auto_linker → patch_safety。",
+            "续写正文 — entity_linking → chapter_intent → context_composer → constraints → rule_stack → writer → enhanced_reviewer/AI 腔质量闸 → [retry?] → auto_linker → patch_safety。",
             build_continue_writing_state_graph,
         ),
         (

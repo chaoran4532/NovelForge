@@ -3,6 +3,7 @@ from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 
+from novel_forge_server.ai_tells import analyze_ai_tells
 from novel_forge_server.agent import (
     build_agent_messages,
     build_agent_route_messages,
@@ -38,6 +39,7 @@ from .agent_tools import (
     budget_exceeded,
     increment_budget,
     infer_next_chapter_plan,
+    merge_ai_tell_review_findings,
     observation_payload,
     parse_review_chapter_result,
     parse_write_chapter_result,
@@ -695,11 +697,13 @@ async def execute_review_chapter_tool(state: AgentOrchestratorState) -> dict[str
     tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
     chapter = tool_input.get("chapter") or {}
     draft = state.get("current_chapter_draft") or {}
+    ai_tell_findings = analyze_ai_tells(str(draft.get("content") or ""))
     prompt = build_review_chapter_prompt(
         state["request"],
         chapter,
         draft,
         state.get("current_retrieval_context") or state.get("retrieval_context"),
+        ai_tell_findings,
     )
     provider_result = await state["runtime"].provider.generate(
         prompt,
@@ -707,13 +711,14 @@ async def execute_review_chapter_tool(state: AgentOrchestratorState) -> dict[str
         max_output_tokens=1600,
         temperature=0.1,
     )
-    review = parse_review_chapter_result(provider_result.text)
+    review = merge_ai_tell_review_findings(parse_review_chapter_result(provider_result.text), ai_tell_findings)
     return {
         "tool_result": {
             "tool_name": "review_chapter",
             "status": review.get("status", "warning"),
             "summary": review.get("summary") or "",
             "chapter_review": review,
+            "ai_tell_findings": ai_tell_findings,
             "warnings": string_list(review.get("warnings")),
             "token_usage": provider_result.token_usage,
             "provider_result": provider_result_payload(provider_result, include_text=True),

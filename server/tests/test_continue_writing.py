@@ -158,11 +158,47 @@ def test_generate_continue_runs_graph_retrieval_writer_reviewer_and_trace(tmp_pa
         assert trace["retrieval"]["response"]["packed_context"]
         assert any(item["asset_type"] == "chapter_goal" for item in trace["planning_constraints"])
         assert any(item["asset_type"] == "scene_beat" for item in trace["planning_constraints"])
+        assert trace["chapter_runtime"]["chapter_intent"]["goal"]
+        assert trace["chapter_runtime"]["context_package"]["selected_context"]
+        assert trace["chapter_runtime"]["rule_stack"]["style_rules"]
         assert trace["writer"]["prompt"]
         assert trace["writer"]["result"]["text"] == FakeOpenAIProvider.writer_text
         assert trace["planning_reviewer"]["planning_review"]["status"] == "pass"
         assert trace["patch_builder"]["patch"]["operations"][0]["type"] == "insert_text"
         assert trace["final_response"]["trace_id"] == "continue-graph-1"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_continue_ai_tell_warning_is_traceable_and_auto_apply_stays_enabled(tmp_path, monkeypatch):
+    reset_fake_provider(
+        writer_text="\n\n".join(
+            [
+                "沈照似乎听见风声。然而他没有回头，然而墙缝里的光仍在抖。",
+                "沈照似乎听见脚步。然而他握紧玄铁令，空气仿佛凝固。",
+                "沈照似乎听见低语。然而秘火照亮旧伤，空气仿佛凝固。",
+                "沈照似乎听见笑声。然而暗门终于打开，空气仿佛凝固。",
+            ]
+        )
+    )
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FakeOpenAIProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        sync_full_planning(client)
+
+        payload = client.post("/generate", json=generation_request("ai-tell-warning")).json()
+
+        assert payload["status"] == "success"
+        assert payload["patch"]["auto_apply"] is True
+        assert payload["planning_review"]["status"] == "warning"
+        assert any("AI 腔检测" in warning for warning in payload["warnings"])
+        trace = json.loads((tmp_path / "traces" / "ai-tell-warning.json").read_text(encoding="utf-8"))
+        finding_codes = {item["code"] for item in trace["planning_reviewer"]["deterministic_findings"]}
+        assert "ai_tell_hedge_density" in finding_codes
+        assert "ai_tell_formulaic_transitions" in finding_codes
     finally:
         app.dependency_overrides.clear()
 

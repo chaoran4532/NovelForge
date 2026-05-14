@@ -590,7 +590,10 @@ NovelForge: Continue Writing
 ```text
 Request Planner
 Retrieve Context
+Chapter Intent
+Context Composer
 Planning Constraints
+Rule Stack Builder
 Writer
 Patch Builder
 Planning Reviewer
@@ -598,7 +601,7 @@ Response Builder
 Trace Payload
 ```
 
-Graph 会读取 Hybrid RAG `packed_context`、planning assets、top hits、当前文件、光标附近正文和用户 prompt，并从章节目标、场景列表和 scene beat 提取结构化 `planning_constraints` 注入 Writer / Planning Reviewer。返回仍使用 `GenerationResponse` / `Patch` 结构，插件写入流程不变：先授权，再检查 `patch.auto_apply` 和 `base_content_hash`，最后插入正文。
+Graph 会读取 Hybrid RAG `packed_context`、planning assets、top hits、当前文件、光标附近正文和用户 prompt，并生成 `chapter_intent`、`context_package`、`rule_stack`，再从章节目标、场景列表和 scene beat 提取结构化 `planning_constraints` 注入 Writer / Planning Reviewer。返回仍使用 `GenerationResponse` / `Patch` 结构，插件写入流程不变：先授权，再检查 `patch.auto_apply` 和 `base_content_hash`，最后插入正文。
 
 `GenerationResponse` 对 continue 额外包含：
 
@@ -657,10 +660,10 @@ Graph 会读取 Hybrid RAG `packed_context`、planning assets、top hits、当�
 Planning Reviewer 行为：
 
 - `pass`：正常返回 insert patch，`patch.auto_apply=true`。
-- `warning`：返回 insert patch，`patch.auto_apply=true`，warnings 同时进入 response 和 patch；如果正文偏离规划，可返回 `planning_deviation` proposal suggestion。
+- `warning`：返回 insert patch，`patch.auto_apply=true`，warnings 同时进入 response 和 patch；如果正文偏离规划，可返回 `planning_deviation` proposal suggestion；AI 腔检测只产生 warning / info，不进入 proposal。
 - `fail` 或 reviewer JSON 不可解析：返回 `status=partial_success`，保留 patch 预览，但 `patch.auto_apply=false`；非法 JSON 不生成 proposal suggestion。
 
-Trace 会保存 `runner.engine=langgraph`、request、request planner、retrieval request/response、planning constraints、writer prompt/result、deterministic reviewer findings、reviewer prompt/result、planning review、patch、final response；`token_usage.raw` 中区分 `writer` 和 `reviewer`。
+Trace 会保存 `runner.engine=langgraph`、request、request planner、retrieval request/response、chapter runtime contract、planning constraints、writer prompt/result、deterministic reviewer findings（含 AI 腔检测）、reviewer prompt/result、planning review、patch、final response；`token_usage.raw` 中区分 `writer` 和 `reviewer`。
 
 ## `POST /planning/expand`
 

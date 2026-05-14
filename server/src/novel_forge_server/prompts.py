@@ -14,6 +14,9 @@ def build_continue_prompt(
     retrieval_context: RetrieveContextResponse | None = None,
     request_plan: dict | None = None,
     planning_constraints: list[dict[str, Any]] | None = None,
+    chapter_intent: dict[str, Any] | None = None,
+    context_package: dict[str, Any] | None = None,
+    rule_stack: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     user_prompt = request.user_prompt.strip() or "请基于当前上下文自然续写一小段。"
     rag_context = retrieval_context.packed_context if retrieval_context and retrieval_context.packed_context else "(未检索到)"
@@ -32,6 +35,11 @@ def build_continue_prompt(
     if request_plan:
         request_plan_text = "\n".join(f"- {key}: {value}" for key, value in request_plan.items() if value)
     planning_constraint_text = format_planning_constraints(planning_constraints or [])
+    chapter_contract_text = format_chapter_contract(
+        chapter_intent=chapter_intent,
+        context_package=context_package,
+        rule_stack=rule_stack,
+    )
     content = f"""任务：续写当前章节。
 
 当前文件：{request.current_file}
@@ -45,6 +53,9 @@ RAG / planning context：
 
 当前写作约束：
 {planning_constraint_text}
+
+章节运行时契约：
+{chapter_contract_text}
 
 Planning Assets：
 {chr(10).join(planning_assets) if planning_assets else "(未检索到章节目标、场景或 beat 规划)"}
@@ -63,6 +74,7 @@ Top Hits：
 - 优先服从当前 scene beat、场景列表和章节目标；再参考卷纲、世界观、人物弧光和情节线。
 - 如果作者要求与规划冲突，优先满足作者要求，但不要静默改写规划事实或把偏离包装成既定设定。
 - 使用 planning assets 和检索证据维持目标、人物动机、世界观约束和连续性。
+- 避免 AI 腔：少用抽象总结和报告式判断，少用“似乎/仿佛/某种意义上”等模糊套话，避免段落同长和连续同构句。
 - 不要总结，不要解释。
 - 不要主动添加过密的 [[双链]] 标注。
 - 输出正文文本。"""
@@ -129,3 +141,48 @@ def format_planning_constraints(planning_constraints: list[dict[str, Any]]) -> s
             line = f"{line}: {summary}"
         lines.append(line)
     return "\n".join(lines)
+
+
+def format_chapter_contract(
+    *,
+    chapter_intent: dict[str, Any] | None,
+    context_package: dict[str, Any] | None,
+    rule_stack: dict[str, Any] | None,
+) -> str:
+    parts: list[str] = []
+    if chapter_intent:
+        goal = chapter_intent.get("goal") or "(未提取)"
+        parts.append(f"- 本章目标：{goal}")
+        for key, label in (
+            ("must_keep", "必须保留"),
+            ("must_avoid", "必须避免"),
+            ("style_focus", "风格注意"),
+        ):
+            values = chapter_intent.get(key)
+            if isinstance(values, list) and values:
+                parts.append(f"- {label}：" + "；".join(str(item) for item in values[:5]))
+    if context_package:
+        entries = context_package.get("selected_context")
+        if isinstance(entries, list) and entries:
+            parts.append("- 选入上下文：" + "；".join(_format_context_entry(item) for item in entries[:6]))
+    if rule_stack:
+        for key, label in (
+            ("hard_rules", "硬规则"),
+            ("planning_rules", "规划规则"),
+            ("style_rules", "文风规则"),
+        ):
+            values = rule_stack.get(key)
+            if isinstance(values, list) and values:
+                parts.append(f"- {label}：" + "；".join(str(item) for item in values[:5]))
+    return "\n".join(parts) if parts else "(未生成章节运行时契约)"
+
+
+def _format_context_entry(entry: Any) -> str:
+    if not isinstance(entry, dict):
+        return str(entry)
+    source = entry.get("source") or "unknown"
+    reason = entry.get("reason") or ""
+    excerpt = str(entry.get("excerpt") or "").strip()
+    if len(excerpt) > 80:
+        excerpt = excerpt[:77] + "..."
+    return f"{source} {reason} {excerpt}".strip()

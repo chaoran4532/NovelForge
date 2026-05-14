@@ -23,11 +23,11 @@ LangGraph Foundation：Agent Orchestrator 主入口、规划 workflow、Agent Ro
 已完成的主链路：
 
 - `/generate mode=continue` 接入 LangGraph 版 ContinueWritingGraph。
-- ContinueWritingGraph 使用 LangGraph `StateGraph` 执行 Request Planner、Retrieve Context、Planning Constraints、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
-- Writer prompt 已注入 Hybrid RAG packed context、planning constraints、planning assets、top hits、当前文件、光标附近正文和用户 prompt。
-- Planning Reviewer 已包含确定性检查和同模型轻量 JSON reviewer，并明确检查 chapter_goal、scene_list / scene 和 scene_beat 偏离。
+- ContinueWritingGraph 使用 LangGraph `StateGraph` 执行 Request Planner、Retrieve Context、Chapter Intent、Context Composer、Planning Constraints、Rule Stack、Writer、Planning Reviewer、Patch Builder 和 Trace Payload。
+- Writer prompt 已注入 Hybrid RAG packed context、chapter runtime contract、planning constraints、planning assets、top hits、当前文件、光标附近正文和用户 prompt。
+- Planning Reviewer 已包含确定性检查、规则型 AI 腔检测和同模型轻量 JSON reviewer，并明确检查 chapter_goal、scene_list / scene、scene_beat 偏离和 AI 腔 residue。
 - `pass` / `warning` 返回可自动应用的 insert patch；`fail` 或 reviewer JSON 不可解析时返回 `partial_success`，并设置 `patch.auto_apply=false`。
-- Trace 已记录 request、retrieval、planning constraints、writer、reviewer、patch 和 final response。
+- Trace 已记录 request、retrieval、chapter runtime contract、planning constraints、writer、reviewer、patch 和 final response。
 - 正文偏离规划时，`/generate continue` 可返回并持久化 `planning_deviation` proposal suggestion；后端仍不写 vault。
 - `/planning/expand` 已支持章节目标拆场景列表、场景列表拆 scene beat，返回待授权 actions。
 - `/planning/reconcile` 已支持正文与规划对比，返回规划文件 action 或 `planning_deviation` suggestion。
@@ -106,7 +106,7 @@ LangGraph Foundation：Agent Orchestrator 主入口、规划 workflow、Agent Ro
 - Trace 查询已跑通：`/trace/get`。
 - 插件端 dirty 队列、同步入口、数据库按钮、用户模式 RAG debug panel 和开发模式 trace viewer 已存在。
 - Agent Chat 的文件哈希仍保留在请求协议和 action 写入校验中，但不会注入给模型看的 Agent prompt。
-- ContinueWritingGraph 已迁移到 LangGraph `StateGraph`，并提取 `planning_constraints`，让 chapter_goal、scene_list 和 scene_beat 直接约束 Writer / Reviewer。
+- ContinueWritingGraph 已迁移到 LangGraph `StateGraph`，并提取 `chapter_intent`、`context_package`、`rule_stack` 和 `planning_constraints`，让章节目标、场景/beat、AI 腔规则和上下文选择直接约束 Writer / Reviewer。
 - `/generate continue` 已有 `proposal_suggestions` 入口，用于记录正文偏离规划的 `planning_deviation` 建议并持久化为 pending proposal。
 - 规划 workflow 已跑通并迁移到 LangGraph：`/planning/expand`、`/planning/reconcile` 保留兼容，Agent Chat 主流程通过 Orchestrator 内部调用规划子图。
 - 单一对话入口已跑通并迁移到 LangGraph：`/agent/chat` 进入 `AgentOrchestratorGraph`，可选择 planning expand、planning reconcile、continue current file、普通 Agent Chat 或澄清降级。
