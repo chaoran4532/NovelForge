@@ -101,19 +101,76 @@ def infer_chapter_count(text: str, max_chapters: int = 3) -> int:
     return min(2, max_chapters)
 
 
+def infer_requested_chapter_no(text: str) -> int | None:
+    match = re.search(r"第\s*(\d+|[零〇一二两三四五六七八九十百]+)\s*[章回]", text)
+    if not match:
+        return None
+    raw = match.group(1)
+    if raw.isdigit():
+        return int(raw)
+    return parse_chinese_number(raw)
+
+
+def parse_chinese_number(raw: str) -> int | None:
+    digits = {
+        "零": 0,
+        "〇": 0,
+        "一": 1,
+        "二": 2,
+        "两": 2,
+        "三": 3,
+        "四": 4,
+        "五": 5,
+        "六": 6,
+        "七": 7,
+        "八": 8,
+        "九": 9,
+    }
+    if not raw:
+        return None
+    if raw in digits:
+        return digits[raw]
+    if "百" in raw:
+        left, _, right = raw.partition("百")
+        hundreds = digits.get(left, 1 if left == "" else None)
+        if hundreds is None:
+            return None
+        tail = parse_chinese_number(right) if right else 0
+        if tail is None:
+            return None
+        return hundreds * 100 + tail
+    if "十" in raw:
+        left, _, right = raw.partition("十")
+        tens = digits.get(left, 1 if left == "" else None)
+        ones = digits.get(right, 0 if right == "" else None)
+        if tens is None or ones is None:
+            return None
+        return tens * 10 + ones
+    if all(char in digits for char in raw):
+        value = 0
+        for char in raw:
+            value = value * 10 + digits[char]
+        return value
+    return None
+
+
 def infer_next_chapter_plan(request: AgentChatRequest, task_plan: dict[str, Any], max_chapters: int = 3) -> list[dict[str, Any]]:
     current_file = request.current_file or ""
-    chapter_count = infer_chapter_count(last_message_text(request), max_chapters=max_chapters)
     current_no, width = infer_chapter_no(current_file, request.active_file_content or "")
     if current_no is None:
         current_no = 0
         width = 3
+    target_chapter_no = task_plan.get("target_chapter_no")
+    if isinstance(target_chapter_no, int) and target_chapter_no > 0:
+        chapter_numbers = [target_chapter_no]
+    else:
+        chapter_count = infer_chapter_count(last_message_text(request), max_chapters=max_chapters)
+        chapter_numbers = [current_no + offset for offset in range(1, chapter_count + 1)]
     parent = PurePosixPath(current_file.replace("\\", "/")).parent
     project = frontmatter_value(request.active_file_content or "", "project")
     volume = frontmatter_value(request.active_file_content or "", "volume") or infer_volume_label(current_file)
     chapters: list[dict[str, Any]] = []
-    for offset in range(1, chapter_count + 1):
-        chapter_no = current_no + offset
+    for chapter_no in chapter_numbers:
         label = f"第{chapter_no:0{width}d}章"
         target_path = str(parent / f"{label}.md") if str(parent) != "." else f"{label}.md"
         chapters.append(

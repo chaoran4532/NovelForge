@@ -334,6 +334,8 @@ cd server && uv run python scripts/generate_langgraph_mermaid.py
 - Agent Chat 输入自然语言“把这个场景列表拆成 beat”是否只调用 `/agent/chat`，并进入 `planning_expand mode=scene_list_to_beats`。
 - Agent Chat 输入自然语言“根据当前正文反向同步规划”是否只调用 `/agent/chat`，并进入 planning reconcile。
 - Agent Chat 输入“继续写当前章节”是否只调用 `/agent/chat`，并返回追加到当前文件末尾的 `modify_file` action。
+- Agent Chat 在第 N 章打开时输入“续写/写第 N+1 章”是否只调用 `/agent/chat`，并返回创建下一章文件的 `create_file` action。
+- Agent Chat 在第 N 章打开时输入“续写/写第 N+2 章”是否返回澄清且不生成 action，避免跳章写入。
 - 普通自然语言“帮我润色当前段落”是否只调用 `/agent/chat`，并走普通 Agent Chat 子图。
 - `/planning/expand` 和 `/planning/reconcile` trace 是否包含 LangGraph runner、request、retrieval context、prompt、provider result 和 response。
 - `/agent/chat`、`/agent/route` 和 `/rewrite` trace 是否包含 LangGraph runner、graph 名称、stages 和原有 viewer 可读字段。

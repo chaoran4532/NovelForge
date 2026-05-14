@@ -103,7 +103,7 @@ should_continue → response_builder → save_trace
 
 **primary_task**：`planning_expand` / `planning_reconcile` / `continue_current_file` / `general_agent_chat` / `multi_chapter_write` / `clarify_or_unsupported`
 
-**多章节写作**：`multi_chapter_write` 会在 Orchestrator 内循环中逐章执行 `retrieve_context → write_chapter → review_chapter → build_file_action`。默认最多 3 章；章节摘要写入正文文件 frontmatter 的 `summary` 字段。后端仍只返回 `create_file` / `modify_file` actions，由插件授权应用。
+**多章节写作**：`multi_chapter_write` 会在 Orchestrator 内循环中逐章执行 `retrieve_context → write_chapter → review_chapter → build_file_action`。默认最多 3 章；章节摘要写入正文文件 frontmatter 的 `summary` 字段。用户在第 N 章打开时输入“续写/写第 N+1 章”会作为单章写作创建下一章文件；跳章请求会返回澄清，不生成写入 action。后端仍只返回 `create_file` / `modify_file` actions，由插件授权应用。
 
 ## ContinueWritingGraph（非线性）
 

@@ -466,6 +466,169 @@ def test_agent_orchestrator_multi_chapter_loop_creates_chapter_files(tmp_path, m
         app.dependency_overrides.clear()
 
 
+def test_agent_orchestrator_explicit_next_chapter_creates_single_file(tmp_path, monkeypatch):
+    set_provider_outputs(
+        "not planner json",
+        {
+            "chapter_title": "第003章 城外秘火",
+            "chapter_summary": "沈照与顾砚抵达城外废驿。",
+            "content": "# 第003章 城外秘火\n\n城外废驿的门半掩着。",
+            "proposal_suggestions": [],
+            "warnings": [],
+        },
+        {"status": "pass", "summary": "第003章审阅通过。", "warnings": [], "proposal_suggestions": []},
+    )
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FakeWorkflowProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        content = "# 第002章\n\n沈照握住玄铁令。"
+        client.post(
+            "/sync/apply",
+            json={
+                "request_id": "explicit-next-sync",
+                "files": [{"path": "05_正文/第01卷/第002章.md", "content": content, "content_hash": "hash-002"}],
+            },
+        )
+        payload = client.post(
+            "/agent/chat",
+            json={
+                "request_id": "explicit-next",
+                "messages": [{"role": "user", "content": "续写第三章"}],
+                "current_file": "05_正文/第01卷/第002章.md",
+                "active_file_content": content,
+                "active_file_hash": "hash-002",
+                "nearby_text": content,
+                "vault_files": ["05_正文/第01卷/第002章.md"],
+                "max_output_tokens": 1000,
+            },
+        ).json()
+
+        assert payload["status"] == "partial_success"
+        assert len(payload["actions"]) == 1
+        assert payload["actions"][0]["type"] == "create_file"
+        assert payload["actions"][0]["target_path"] == "05_正文/第01卷/第003章.md"
+        trace = json.loads((tmp_path / "traces" / "explicit-next.json").read_text(encoding="utf-8"))
+        assert trace["selected_workflow"] == "multi_chapter_write"
+        assert trace["agent_loop"]["task_plan"]["target_chapter_no"] == 3
+        assert trace["agent_loop"]["final_decision"]["actions"] == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_agent_orchestrator_explicit_zero_padded_next_chapter_creates_single_file(tmp_path, monkeypatch):
+    set_provider_outputs(
+        "not planner json",
+        {
+            "chapter_title": "第003章",
+            "chapter_summary": "第三章摘要。",
+            "content": "# 第003章\n\n第三章正文。",
+            "proposal_suggestions": [],
+            "warnings": [],
+        },
+        {"status": "pass", "summary": "通过。", "warnings": [], "proposal_suggestions": []},
+    )
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FakeWorkflowProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        content = "# 第002章\n\n第二章正文。"
+        client.post(
+            "/sync/apply",
+            json={
+                "request_id": "explicit-padded-sync",
+                "files": [{"path": "05_正文/第01卷/第002章.md", "content": content, "content_hash": "hash-002"}],
+            },
+        )
+        payload = client.post(
+            "/agent/chat",
+            json={
+                "request_id": "explicit-padded",
+                "messages": [{"role": "user", "content": "写第003章"}],
+                "current_file": "05_正文/第01卷/第002章.md",
+                "active_file_content": content,
+                "active_file_hash": "hash-002",
+                "nearby_text": content,
+                "vault_files": ["05_正文/第01卷/第002章.md"],
+                "max_output_tokens": 1000,
+            },
+        ).json()
+
+        assert payload["status"] == "partial_success"
+        assert [action["target_path"] for action in payload["actions"]] == ["05_正文/第01卷/第003章.md"]
+        assert payload["actions"][0]["type"] == "create_file"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_agent_orchestrator_explicit_skip_chapter_asks_for_context(tmp_path, monkeypatch):
+    set_provider_outputs("not planner json")
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FakeWorkflowProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        content = "# 第002章\n\n第二章正文。"
+        payload = client.post(
+            "/agent/chat",
+            json={
+                "request_id": "explicit-skip",
+                "messages": [{"role": "user", "content": "续写第四章"}],
+                "current_file": "05_正文/第01卷/第002章.md",
+                "active_file_content": content,
+                "active_file_hash": "hash-002",
+                "nearby_text": content,
+                "vault_files": ["05_正文/第01卷/第002章.md"],
+                "max_output_tokens": 1000,
+            },
+        ).json()
+
+        assert payload["status"] == "partial_success"
+        assert payload["actions"] == []
+        assert "第004章" in payload["assistant_message"]
+        trace = json.loads((tmp_path / "traces" / "explicit-skip.json").read_text(encoding="utf-8"))
+        assert trace["selected_workflow"] == "clarify_or_unsupported"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_agent_orchestrator_explicit_chapter_without_current_no_asks_for_context(tmp_path, monkeypatch):
+    set_provider_outputs("not planner json")
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FakeWorkflowProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        content = "还没有章节标题。"
+        payload = client.post(
+            "/agent/chat",
+            json={
+                "request_id": "explicit-no-current-no",
+                "messages": [{"role": "user", "content": "续写第三章"}],
+                "current_file": "05_正文/第01卷/草稿.md",
+                "active_file_content": content,
+                "active_file_hash": "hash-draft",
+                "nearby_text": content,
+                "vault_files": ["05_正文/第01卷/草稿.md"],
+                "max_output_tokens": 1000,
+            },
+        ).json()
+
+        assert payload["status"] == "partial_success"
+        assert payload["actions"] == []
+        assert "无法推断章节号" in payload["assistant_message"]
+        trace = json.loads((tmp_path / "traces" / "explicit-no-current-no.json").read_text(encoding="utf-8"))
+        assert trace["selected_workflow"] == "clarify_or_unsupported"
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_agent_orchestrator_multi_chapter_merges_ai_tell_warnings(tmp_path, monkeypatch):
     ai_tell_content = "\n\n".join(
         [

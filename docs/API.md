@@ -73,6 +73,8 @@ NovelForge: Open Agent Chat
 
 当用户要求“连续写两章 / 写两三章 / 写更多章节 / 生成后面几章”时，Orchestrator 会选择 `multi_chapter_write`，在内部循环中逐章执行检索、章节生成、章节审阅和文件 action 构建。默认最多生成 3 章；用户未明确数量时默认 2 章。
 
+当用户在第 N 章打开时要求“续写/写第 N+1 章”，Orchestrator 会按单章 `multi_chapter_write` 创建下一章文件。若用户要求跳到第 N+2 章或更远章节，或当前文件无法推断章节号，则返回澄清响应，不生成写入 action。“继续写当前章节”仍走 `continue_current_file`，只追加当前文件。
+
 多章节 action 仍使用现有响应字段：
 
 - 新章节文件不存在：返回 `create_file` action。

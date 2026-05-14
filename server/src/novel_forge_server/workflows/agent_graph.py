@@ -38,7 +38,9 @@ from .agent_tools import (
     build_write_chapter_prompt,
     budget_exceeded,
     increment_budget,
+    infer_chapter_no,
     infer_next_chapter_plan,
+    infer_requested_chapter_no,
     merge_ai_tell_review_findings,
     observation_payload,
     parse_review_chapter_result,
@@ -99,6 +101,8 @@ risk_level 判定：
 - 用户要求拆 beat、生成节拍、把场景列表细化成 beat，或输入 /expand beats → primary_task=planning_expand + planning_mode=scene_list_to_beats。
 - 用户要求对齐规划、反向更新规划、检查正文是否偏离规划、同步正文变化到规划，或输入 /reconcile → primary_task=planning_reconcile。
 - 用户要求连续写两三章、写更多章节、生成后面几章、下一批章节 → primary_task=multi_chapter_write。
+- 用户要求续写/写“第 N 章”，且 N 是当前章节的下一章 → primary_task=multi_chapter_write，max_chapters=1。
+- 用户要求续写/写“第 N 章”，但 N 不是当前章节的下一章 → primary_task=clarify_or_unsupported。
 - 用户要求继续写、续写、往当前章节后面写 → primary_task=continue_current_file。
 - 普通问答、整理设定、创建文件、自由文件操作、无法明确归入受控规划/续写的请求 → primary_task=general_agent_chat。
 - 需要写入但没有当前文件时 → primary_task=clarify_or_unsupported。
@@ -1061,12 +1065,25 @@ def parse_orchestrator_plan(
             target = "general_agent_chat"
             task_plan["primary_task"] = target
 
+    target, planning_mode, task_plan, override_summary = _apply_explicit_chapter_override(
+        request,
+        target,
+        planning_mode,
+        task_plan,
+        warnings,
+    )
+
     confidence = payload.get("confidence")
     if not isinstance(confidence, int | float):
         confidence = None
     if confidence is not None:
         confidence = max(0.0, min(1.0, float(confidence)))
-    if confidence is not None and confidence < 0.55 and target not in {"general_agent_chat", "clarify_or_unsupported"}:
+    if (
+        override_summary is None
+        and confidence is not None
+        and confidence < 0.55
+        and target not in {"general_agent_chat", "clarify_or_unsupported"}
+    ):
         warnings.append("Orchestrator planner confidence was low; falling back to Agent Chat.")
         target = "general_agent_chat"
         planning_mode = None
@@ -1083,7 +1100,7 @@ def parse_orchestrator_plan(
     task_plan = _apply_risk_gate(task_plan, request)
 
     warnings.extend(string_list(payload.get("warnings")))
-    summary = str(payload.get("summary") or default_plan_summary(target, planning_mode))
+    summary = override_summary or str(payload.get("summary") or default_plan_summary(target, planning_mode))
     return {
         "target_workflow": target,
         "task_plan": task_plan,
@@ -1095,6 +1112,84 @@ def parse_orchestrator_plan(
         "raw": payload,
         "token_usage": token_usage,
     }
+
+
+def _apply_explicit_chapter_override(
+    request: AgentChatRequest,
+    target: str,
+    planning_mode: str | None,
+    task_plan: dict[str, Any],
+    warnings: list[str],
+) -> tuple[str, str | None, dict[str, Any], str | None]:
+    message = last_user_message(request)
+    requested_no = infer_requested_chapter_no(message)
+    if requested_no is None:
+        return target, planning_mode, task_plan, None
+    if not _is_explicit_chapter_write_request(message):
+        return target, planning_mode, task_plan, None
+
+    current_no, _ = infer_chapter_no(request.current_file or "", request.active_file_content or "")
+    if current_no is None:
+        warnings.append("检测到明确目标章节，但无法从当前文件推断当前章节号。")
+        return (
+            "clarify_or_unsupported",
+            None,
+            {
+                **task_plan,
+                "primary_task": "clarify_or_unsupported",
+                "write_mode": "none",
+                "target_chapter_no": requested_no,
+            },
+            "我检测到你要写指定章节，但当前文件无法推断章节号。请打开目标章节的前一章正文后再试。",
+        )
+
+    expected_no = current_no + 1
+    if requested_no != expected_no:
+        warnings.append(f"检测到目标第{requested_no:03d}章，但当前文件是第{current_no:03d}章；只允许创建下一章。")
+        return (
+            "clarify_or_unsupported",
+            None,
+            {
+                **task_plan,
+                "primary_task": "clarify_or_unsupported",
+                "write_mode": "none",
+                "target_chapter_no": requested_no,
+            },
+            f"我检测到你要写第{requested_no:03d}章，但当前打开的是第{current_no:03d}章。请先打开第{requested_no - 1:03d}章，或改为继续写当前章节。",
+        )
+
+    budget = dict(task_plan.get("budget") or _default_budget())
+    budget["max_chapters"] = 1
+    return (
+        "multi_chapter_write",
+        None,
+        {
+            **task_plan,
+            "primary_task": "multi_chapter_write",
+            "write_mode": "create",
+            "risk_level": "high",
+            "budget": budget,
+            "target_chapter_no": requested_no,
+        },
+        f"我识别为下一章写作请求，将生成第{requested_no:03d}章文件操作。",
+    )
+
+
+def _is_explicit_chapter_write_request(text: str) -> bool:
+    if infer_planning_mode(text) or is_reconcile_request(text):
+        return False
+    return any(
+        keyword in text
+        for keyword in (
+            "续写",
+            "写第",
+            "写 第",
+            "写出第",
+            "撰写第",
+            "生成第",
+            "创作第",
+        )
+    )
 
 
 def _normalize_task_plan(
@@ -1239,26 +1334,43 @@ def fallback_orchestrator_plan(
     if inferred_mode:
         target = "planning_expand"
         planning_mode = inferred_mode
+    task_plan = {
+        "primary_task": target,
+        "goal": text,
+        "subtasks": [],
+        "allowed_tools": [],
+        "risk_level": "medium",
+        "budget": _default_budget(),
+        "required_reviewers": [],
+        "write_mode": (
+            "append"
+            if target == "continue_current_file"
+            else "replace"
+            if target == "planning_reconcile"
+            else "create"
+            if target == "multi_chapter_write"
+            else "none"
+        ),
+    }
+    target, planning_mode, task_plan, override_summary = _apply_explicit_chapter_override(
+        request,
+        target,
+        planning_mode,
+        task_plan,
+        warnings,
+    )
     if target in {"planning_expand", "planning_reconcile", "continue_current_file", "multi_chapter_write"} and not (
         request.current_file and request.active_file_content is not None and request.active_file_hash
     ):
         target = "clarify_or_unsupported"
-    write_mode = "append" if target == "continue_current_file" else "replace" if target == "planning_reconcile" else "create" if target == "multi_chapter_write" else "none"
+        task_plan["primary_task"] = target
+        task_plan["write_mode"] = "none"
     return {
         "target_workflow": target,
-        "task_plan": {
-            "primary_task": target,
-            "goal": text,
-            "subtasks": [],
-            "allowed_tools": [],
-            "risk_level": "medium",
-            "budget": _default_budget(),
-            "required_reviewers": [],
-            "write_mode": write_mode,
-        },
+        "task_plan": task_plan,
         "planning_mode": planning_mode,
         "user_prompt": text,
-        "summary": default_plan_summary(target, planning_mode),
+        "summary": override_summary or default_plan_summary(target, planning_mode),
         "confidence": None,
         "warnings": warnings,
         "raw": raw,
