@@ -68,7 +68,7 @@ graph TD;
 - **AgentChatGraph**：自由对话 Agent — RAG → prompt → LLM → action 解析。
 - **RewriteGraph**：选区改写 — prompt → LLM → patch_builder → response。
 - **ConsistencyCheckGraph**：事实一致性检查 — retrieve → LLM 冲突检测 → conflict report + proposals。
-- **AgentOrchestratorGraph**：Orchestrator 入口 — intake → planner → retrieve → agent loop controller → tool executor → observe → should_continue。
+- **AgentOrchestratorGraph**：Orchestrator 入口 — intake → planner → retrieve → agent loop controller → tool executor → observe → should_continue；multi_chapter_write 内部使用 EvidencePack + Writer + 并行 reviewer + Coordinator + PatchSafety。
 - **AgentRouterGraph**：兼容调试用轻量路由。
 
 ## ContinueWritingGraph
@@ -296,7 +296,7 @@ graph TD;
 
 ## AgentOrchestratorGraph
 
-Orchestrator 入口 — intake → planner → retrieve → agent loop controller → tool executor → observe → should_continue。
+Orchestrator 入口 — intake → planner → retrieve → agent loop controller → tool executor → observe → should_continue；multi_chapter_write 内部使用 EvidencePack + Writer + 并行 reviewer + Coordinator + PatchSafety。
 
 ```mermaid
 ---

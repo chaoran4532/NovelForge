@@ -36,6 +36,31 @@ def set_provider_outputs(*items: dict | str) -> None:
     FakeWorkflowProvider.text = FakeWorkflowProvider.queue[-1] if FakeWorkflowProvider.queue else "{}"
 
 
+def reviewer_pass(summary: str = "审阅通过。") -> dict:
+    return {"status": "pass", "summary": summary, "findings": [], "warnings": [], "proposal_suggestions": []}
+
+
+def reviewer_warning(summary: str, warnings: list[str] | None = None) -> dict:
+    return {
+        "status": "warning",
+        "summary": summary,
+        "findings": [{"severity": "medium", "category": "planning", "message": summary, "evidence_refs": [], "suggested_fix": ""}],
+        "warnings": warnings or [],
+        "proposal_suggestions": [],
+    }
+
+
+def reviewer_fail(summary: str, *, category: str = "fact") -> dict:
+    return {
+        "status": "fail",
+        "summary": summary,
+        "findings": [{"severity": "high", "category": category, "message": summary, "evidence_refs": ["fact:test"], "suggested_fix": "重写冲突段落"}],
+        "required_revisions": [summary],
+        "warnings": [summary],
+        "proposal_suggestions": [],
+    }
+
+
 def override_settings(tmp_path):
     def _override() -> Settings:
         return Settings(
@@ -409,7 +434,9 @@ def test_agent_orchestrator_multi_chapter_loop_creates_chapter_files(tmp_path, m
             ],
             "warnings": [],
         },
-        {"status": "pass", "summary": "第002章审阅通过。", "warnings": [], "proposal_suggestions": []},
+        reviewer_pass("第002章连续性通过。"),
+        reviewer_pass("第002章规划对齐通过。"),
+        reviewer_pass("第002章文风通过。"),
         {
             "chapter_title": "第003章 城外秘火",
             "chapter_summary": "沈照与顾砚抵达城外废驿，确认秘火旧伤和玄铁令存在同源反应。",
@@ -417,7 +444,9 @@ def test_agent_orchestrator_multi_chapter_loop_creates_chapter_files(tmp_path, m
             "proposal_suggestions": [],
             "warnings": [],
         },
-        {"status": "warning", "summary": "缺少第003章明确 beat，但连续性可接受。", "warnings": ["missing beat"], "proposal_suggestions": []},
+        reviewer_pass("第003章连续性通过。"),
+        reviewer_warning("缺少第003章明确 beat，但连续性可接受。", ["missing beat"]),
+        reviewer_pass("第003章文风通过。"),
     )
     import novel_forge_server.main as main_module
 
@@ -459,9 +488,12 @@ def test_agent_orchestrator_multi_chapter_loop_creates_chapter_files(tmp_path, m
         assert "本会话始终允许" in payload["assistant_message"]
         trace = json.loads((tmp_path / "traces" / "multi-chapter.json").read_text(encoding="utf-8"))
         assert trace["selected_workflow"] == "multi_chapter_write"
-        assert len(trace["agent_loop"]["steps"]) >= 8
+        assert len(trace["agent_loop"]["steps"]) >= 12
         assert trace["agent_loop"]["steps"][0]["tool_name"] == "retrieve_context"
         assert trace["agent_loop"]["final_decision"]["actions"] == 2
+        assert trace["multi_agent"]["version"] == "writing-v1"
+        assert len(trace["multi_agent"]["chapter_runs"]) == 2
+        assert {"evidence_pack", "writer", "reviewers", "coordinator", "patch_safety"} <= set(trace["multi_agent"]["chapter_runs"][0])
     finally:
         app.dependency_overrides.clear()
 
@@ -476,7 +508,9 @@ def test_agent_orchestrator_explicit_next_chapter_creates_single_file(tmp_path, 
             "proposal_suggestions": [],
             "warnings": [],
         },
-        {"status": "pass", "summary": "第003章审阅通过。", "warnings": [], "proposal_suggestions": []},
+        reviewer_pass("第003章连续性通过。"),
+        reviewer_pass("第003章规划通过。"),
+        reviewer_pass("第003章文风通过。"),
     )
     import novel_forge_server.main as main_module
 
@@ -528,7 +562,9 @@ def test_agent_orchestrator_explicit_zero_padded_next_chapter_creates_single_fil
             "proposal_suggestions": [],
             "warnings": [],
         },
-        {"status": "pass", "summary": "通过。", "warnings": [], "proposal_suggestions": []},
+        reviewer_pass("连续性通过。"),
+        reviewer_pass("规划通过。"),
+        reviewer_pass("文风通过。"),
     )
     import novel_forge_server.main as main_module
 
@@ -654,7 +690,9 @@ def test_agent_orchestrator_multi_chapter_merges_ai_tell_warnings(tmp_path, monk
             "proposal_suggestions": [],
             "warnings": [],
         },
-        {"status": "pass", "summary": "第002章审阅通过。", "warnings": [], "proposal_suggestions": []},
+        reviewer_pass("第002章连续性通过。"),
+        reviewer_pass("第002章规划通过。"),
+        reviewer_pass("第002章文风通过。"),
     )
     import novel_forge_server.main as main_module
 
@@ -688,9 +726,139 @@ def test_agent_orchestrator_multi_chapter_merges_ai_tell_warnings(tmp_path, monk
         assert payload["actions"][0]["risk"] == "high"
         assert any("AI 腔检测" in warning for warning in payload["warnings"])
         trace = json.loads((tmp_path / "traces" / "multi-ai-tell.json").read_text(encoding="utf-8"))
-        review_steps = [step for step in trace["agent_loop"]["steps"] if step["tool_name"] == "review_chapter"]
+        review_steps = [step for step in trace["agent_loop"]["steps"] if step["tool_name"] == "review_and_coordinate"]
         assert review_steps
-        assert review_steps[0]["observation"]["ai_tell_findings"]
+        assert trace["multi_agent"]["chapter_runs"][0]["reviewers"]["style"]["raw"]["ai_tell_findings"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_agent_orchestrator_multi_chapter_continuity_fail_retries_then_blocks(tmp_path, monkeypatch):
+    set_provider_outputs(
+        {
+            "target_workflow": "multi_chapter_write",
+            "user_prompt": "请写下一章",
+            "summary": "我识别为多章节写作。",
+            "confidence": 0.9,
+            "task_plan": {"primary_task": "multi_chapter_write", "budget": {"max_chapters": 1}},
+            "warnings": [],
+        },
+        {
+            "chapter_title": "第002章 玉佩破局",
+            "chapter_summary": "沈照使用已失去的玉佩破局。",
+            "content": "# 第002章 玉佩破局\n\n沈照举起早已失去的玉佩。",
+            "proposal_suggestions": [],
+            "warnings": [],
+        },
+        reviewer_fail("玉佩已在上一章失去，本章仍使用玉佩破局。", category="fact"),
+        reviewer_pass("规划通过。"),
+        reviewer_pass("文风通过。"),
+        {
+            "chapter_title": "第002章 玉佩破局",
+            "chapter_summary": "沈照再次误用玉佩设定。",
+            "content": "# 第002章 玉佩破局\n\n沈照还是举起了玉佩。",
+            "proposal_suggestions": [],
+            "warnings": [],
+        },
+        reviewer_fail("返工后仍使用已失去的玉佩。", category="fact"),
+        reviewer_pass("规划通过。"),
+        reviewer_pass("文风通过。"),
+    )
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FakeWorkflowProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        content = "# 第001章\n\n沈照失去了玉佩。"
+        payload = client.post(
+            "/agent/chat",
+            json={
+                "request_id": "multi-continuity-block",
+                "messages": [{"role": "user", "content": "请写下一章"}],
+                "current_file": "05_正文/第01卷/第001章.md",
+                "active_file_content": content,
+                "active_file_hash": "hash-001",
+                "nearby_text": content,
+                "vault_files": ["05_正文/第01卷/第001章.md"],
+                "max_output_tokens": 1000,
+            },
+        ).json()
+
+        assert payload["status"] == "partial_success"
+        assert payload["actions"] == []
+        assert any("ContinuityReviewerAgent failed after retry" in warning for warning in payload["warnings"])
+        trace = json.loads((tmp_path / "traces" / "multi-continuity-block.json").read_text(encoding="utf-8"))
+        run = trace["multi_agent"]["chapter_runs"][0]
+        assert run["coordinator"]["decision"] == "block"
+        assert run["retry"]["revision_brief"]["retry_reason"] == "continuity_conflict"
+        assert run["patch_safety"]["status"] == "fail"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_agent_orchestrator_multi_chapter_planning_warning_allows_action_and_proposal(tmp_path, monkeypatch):
+    planning_warning = {
+        "status": "warning",
+        "summary": "正文合理偏离 scene beat，建议确认是否反向更新规划。",
+        "findings": [{"severity": "medium", "category": "planning", "message": "scene beat 偏离", "evidence_refs": ["planning:beat"], "suggested_fix": ""}],
+        "warnings": ["planning deviation"],
+        "proposal_suggestions": [
+            {
+                "proposal_type": "planning_deviation",
+                "target_path": "04_章节规划/第01卷/第002章.md",
+                "summary": "第002章偏离 scene beat",
+                "rationale": "草稿采用了更合理的剧情推进。",
+                "risk_level": "medium",
+                "payload": {"deviation": "scene beat 偏离"},
+            }
+        ],
+    }
+    set_provider_outputs(
+        {
+            "target_workflow": "multi_chapter_write",
+            "user_prompt": "请写下一章",
+            "summary": "我识别为多章节写作。",
+            "confidence": 0.9,
+            "task_plan": {"primary_task": "multi_chapter_write", "budget": {"max_chapters": 1}},
+            "warnings": [],
+        },
+        {
+            "chapter_title": "第002章",
+            "chapter_summary": "第二章摘要。",
+            "content": "# 第002章\n\n第二章正文。",
+            "warnings": [],
+        },
+        reviewer_pass("连续性通过。"),
+        planning_warning,
+        reviewer_pass("文风通过。"),
+    )
+    import novel_forge_server.main as main_module
+
+    monkeypatch.setattr(main_module, "OpenAIProvider", FakeWorkflowProvider)
+    app.dependency_overrides[get_settings] = override_settings(tmp_path)
+    try:
+        client = TestClient(app)
+        content = "# 第001章\n\n第一章正文。"
+        payload = client.post(
+            "/agent/chat",
+            json={
+                "request_id": "multi-planning-warning",
+                "messages": [{"role": "user", "content": "请写下一章"}],
+                "current_file": "05_正文/第01卷/第001章.md",
+                "active_file_content": content,
+                "active_file_hash": "hash-001",
+                "nearby_text": content,
+                "vault_files": ["05_正文/第01卷/第001章.md"],
+                "max_output_tokens": 1000,
+            },
+        ).json()
+
+        assert payload["status"] == "partial_success"
+        assert len(payload["actions"]) == 1
+        assert payload["proposal_suggestions"][0]["proposal_type"] == "planning_deviation"
+        trace = json.loads((tmp_path / "traces" / "multi-planning-warning.json").read_text(encoding="utf-8"))
+        assert trace["multi_agent"]["chapter_runs"][0]["coordinator"]["decision"] == "pass_with_warnings"
     finally:
         app.dependency_overrides.clear()
 
@@ -704,14 +872,18 @@ def test_agent_orchestrator_multi_chapter_skips_existing_unknown_file(tmp_path, 
             "content": "# 第002章\n\n第二章正文。",
             "warnings": [],
         },
-        {"status": "pass", "summary": "通过。", "warnings": [], "proposal_suggestions": []},
+        reviewer_pass("第002章连续性通过。"),
+        reviewer_pass("第002章规划通过。"),
+        reviewer_pass("第002章文风通过。"),
         {
             "chapter_title": "第003章",
             "chapter_summary": "第三章摘要。",
             "content": "# 第003章\n\n第三章正文。",
             "warnings": [],
         },
-        {"status": "pass", "summary": "通过。", "warnings": [], "proposal_suggestions": []},
+        reviewer_pass("第003章连续性通过。"),
+        reviewer_pass("第003章规划通过。"),
+        reviewer_pass("第003章文风通过。"),
     )
     import novel_forge_server.main as main_module
 

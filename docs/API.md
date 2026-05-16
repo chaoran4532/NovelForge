@@ -71,7 +71,9 @@ NovelForge: Open Agent Chat
 
 ### 多章节写作
 
-当用户要求“连续写两章 / 写两三章 / 写更多章节 / 生成后面几章”时，Orchestrator 会选择 `multi_chapter_write`，在内部循环中逐章执行检索、章节生成、章节审阅和文件 action 构建。默认最多生成 3 章；用户未明确数量时默认 2 章。
+当用户要求“连续写两章 / 写两三章 / 写更多章节 / 生成后面几章”时，Orchestrator 会选择 `multi_chapter_write`，在内部循环中逐章执行 `retrieve_context → build_evidence_pack → write_chapter → review_and_coordinate → patch_safety → build_file_action`。用户未明确数量时默认 2 章；用户明确要求时最多 3 章。
+
+`review_and_coordinate` 会并行运行 Continuity / PlanningAlignment / Style 三个 reviewer，并由规则优先的 Coordinator 汇总。Continuity fail 会触发最多一次定向返工，返工后仍 fail 则不生成写入 action；Planning warning/fail 可返回 action + warning/proposal；Style fail/异常默认降级为 warning；PatchSafety fail 绝对不生成 action。
 
 当用户在第 N 章打开时要求“续写/写第 N+1 章”，Orchestrator 会按单章 `multi_chapter_write` 创建下一章文件。若用户要求跳到第 N+2 章或更远章节，或当前文件无法推断章节号，则返回澄清响应，不生成写入 action。“继续写当前章节”仍走 `continue_current_file`，只追加当前文件。
 
@@ -138,9 +140,9 @@ summary: "本章摘要..."
 }
 ```
 
-Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新事实、新关系和高风险规划变更。合法 suggestions 会自动写入 `/proposals/list` 可见的待确认 proposal。若用户请求“继续写当前章节”，Orchestrator 会基于当前文件全文和检索上下文生成追加到文件末尾的 `modify_file` action；缺少当前文件时返回澄清消息，不生成写入 action。若用户请求多章节写作，Orchestrator 会返回多个待授权的 `create_file` / `modify_file` actions。
+Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新事实、新关系和高风险规划变更。合法 suggestions 会自动写入 `/proposals/list` 可见的待确认 proposal。若用户请求“继续写当前章节”，Orchestrator 会基于当前文件全文和检索上下文生成追加到文件末尾的 `modify_file` action；缺少当前文件时返回澄清消息，不生成写入 action。若用户请求多章节写作，Orchestrator 会返回多个待授权的 `create_file` / `modify_file` actions。多章节 reviewer 只把长期事实或规划状态变化生成 proposal，普通文风建议只进入 warnings / trace。
 
-`trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 Orchestrator request、planner、selected workflow、RAG 检索、agent loop steps、executor result、最终 response 和错误信息。
+`trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 Orchestrator request、planner、selected workflow、RAG 检索、agent loop steps、executor result、最终 response 和错误信息。多章节写作 trace 额外包含 `multi_agent: { version: "writing-v1", chapter_runs: [...] }`，记录 EvidencePack、writer、parallel reviewers、Coordinator、retry 和 PatchSafety；`/agent/chat` 主响应 schema 不变。
 
 ## `POST /agent/route`
 

@@ -95,7 +95,7 @@ should_continue → response_builder → save_trace
 | `risk_gate` | 非 LLM 节点，根据 risk_level + 任务类型补充 required_reviewers |
 | `retrieve_context` | 调用 HybridRetriever 获取 RAG 上下文 |
 | `agent_loop_controller` | 根据 task_plan、observations 和预算选择下一个受控工具 |
-| `tool_executor` | 执行白名单工具：retrieve_context / agent_chat / continue / planning / write_chapter / review_chapter / build_file_action |
+| `tool_executor` | 执行白名单工具：retrieve_context / agent_chat / continue / planning / build_evidence_pack / write_chapter / review_and_coordinate / patch_safety / build_file_action |
 | `observe` | 标准化工具结果，累计 actions、proposal_suggestions、warnings 和 trace step |
 | `should_continue` | 根据 finish、预算和任务完成度决定继续循环或结束 |
 | `response_builder` | 组装最终 AgentChatResponse |
@@ -103,7 +103,7 @@ should_continue → response_builder → save_trace
 
 **primary_task**：`planning_expand` / `planning_reconcile` / `continue_current_file` / `general_agent_chat` / `multi_chapter_write` / `clarify_or_unsupported`
 
-**多章节写作**：`multi_chapter_write` 会在 Orchestrator 内循环中逐章执行 `retrieve_context → write_chapter → review_chapter → build_file_action`。默认最多 3 章；章节摘要写入正文文件 frontmatter 的 `summary` 字段。用户在第 N 章打开时输入“续写/写第 N+1 章”会作为单章写作创建下一章文件；跳章请求会返回澄清，不生成写入 action。后端仍只返回 `create_file` / `modify_file` actions，由插件授权应用。
+**多章节写作**：`multi_chapter_write` 会在 Orchestrator 内循环中逐章执行 `retrieve_context → build_evidence_pack → write_chapter → review_and_coordinate → patch_safety → build_file_action`。默认未明确数量时写 2 章，显式要求时最多 3 章；章节摘要写入正文文件 frontmatter 的 `summary` 字段。`review_and_coordinate` 并行运行 Continuity / PlanningAlignment / Style reviewer，并由规则优先的 Coordinator 决定通过、warning、阻断或最多一次返工。用户在第 N 章打开时输入“续写/写第 N+1 章”会作为单章写作创建下一章文件；跳章请求会返回澄清，不生成写入 action。后端仍只返回 `create_file` / `modify_file` actions，由插件授权应用。
 
 ## ContinueWritingGraph（非线性）
 
@@ -279,7 +279,8 @@ User Request
     │                       └── task_plan.primary_task = "multi_chapter_write"
     │                               │
     │                               └──→ agent loop:
-    │                                   retrieve_context → write_chapter → review_chapter → build_file_action
+    │                                   retrieve_context → build_evidence_pack → write_chapter
+    │                                   → review_and_coordinate → patch_safety → build_file_action
     │
     ├── /generate?mode=continue ──→ ContinueWritingGraph (直接)
     ├── /rewrite                  ──→ RewriteGraph (直接)

@@ -1858,13 +1858,17 @@ agent_chat
 continue_current_file
 planning_expand
 planning_reconcile
+build_evidence_pack
 write_chapter
-review_chapter
+review_and_coordinate
+patch_safety
 build_file_action
 finish
 ```
 
-`multi_chapter_write` 不新增独立 Graph，而是在 `AgentOrchestratorGraph` 内逐章执行检索、章节生成、章节审阅和文件 action 构建。默认最多 3 章；章节摘要写入 `draft_chunk` 正文文件 frontmatter 的 `summary` 字段。后端仍只返回 `AgentFileAction`，插件端可用现有“本会话始终允许”复用 Write / Edit / CreateFolder 工具级授权。
+`multi_chapter_write` 不新增独立 Graph，而是在 `AgentOrchestratorGraph` 内逐章执行 `retrieve_context → build_evidence_pack → write_chapter → review_and_coordinate → patch_safety → build_file_action`。其中 `build_evidence_pack` 是确定性证据包装器；`review_and_coordinate` 并行调用 Continuity / PlanningAlignment / Style 三个专职 reviewer，再由规则优先的 Coordinator 决定通过、warning、阻断或最多一次定向返工；`patch_safety` 是规则化写入安全闸。未明确章节数时默认 2 章，显式要求时最多 3 章；章节摘要写入 `draft_chunk` 正文文件 frontmatter 的 `summary` 字段。后端仍只返回 `AgentFileAction`，插件端可用现有“本会话始终允许”复用 Write / Edit / CreateFolder 工具级授权。
+
+多 Agent 写作 v1 采用 **Coordinator + 专职 Agent**，不是自由群聊。Writer 只生成草稿；ContinuityReviewer 检查硬事实、时间线、角色状态和知情边界；PlanningAlignmentReviewer 检查章节目标、场景列表和 beat 对齐；StyleReviewer 检查 AI 腔、节奏和视角；Coordinator 汇总结构化报告并生成返工 brief 或聚合 warning。所有中间产物进入 trace 的 `multi_agent.version=writing-v1` 与 `chapter_runs`，普通 `/agent/chat` 响应 schema 不变。
 
 后续完整规划子图仍按同一规范扩展：
 

@@ -336,6 +336,8 @@ cd server && uv run python scripts/generate_langgraph_mermaid.py
 - Agent Chat 输入“继续写当前章节”是否只调用 `/agent/chat`，并返回追加到当前文件末尾的 `modify_file` action。
 - Agent Chat 在第 N 章打开时输入“续写/写第 N+1 章”是否只调用 `/agent/chat`，并返回创建下一章文件的 `create_file` action。
 - Agent Chat 在第 N 章打开时输入“续写/写第 N+2 章”是否返回澄清且不生成 action，避免跳章写入。
+- Agent Chat 多章节写作 trace 是否包含 `multi_agent.version=writing-v1`、每章 `evidence_pack`、`writer`、`reviewers`、`coordinator`、`patch_safety`。
+- 多章节写作中 ContinuityReviewer fail 是否最多触发一次 retry，retry 后仍 fail 是否不生成 action；Planning warning 是否允许 action 并返回 `planning_deviation` proposal；PatchSafety fail 是否绝对不生成 action。
 - 普通自然语言“帮我润色当前段落”是否只调用 `/agent/chat`，并走普通 Agent Chat 子图。
 - `/planning/expand` 和 `/planning/reconcile` trace 是否包含 LangGraph runner、request、retrieval context、prompt、provider result 和 response。
 - `/agent/chat`、`/agent/route` 和 `/rewrite` trace 是否包含 LangGraph runner、graph 名称、stages 和原有 viewer 可读字段。
@@ -353,12 +355,12 @@ cd server && uv run python scripts/generate_langgraph_mermaid.py
 
 - 后端不直接写 vault。
 - Agent Chat 当前不是流式响应。
-- Agent Chat 开发模式显示请求完成后的 Orchestrator workflow trace，其中包含 `agent_loop.steps`；它仍不显示实时执行事件流，`/agent/route` trace 只用于兼容接口直接调试。
+- Agent Chat 开发模式显示请求完成后的 Orchestrator workflow trace，其中包含 `agent_loop.steps`；多章节写作还包含 `multi_agent.chapter_runs`。它仍不显示实时执行事件流，`/agent/route` trace 只用于兼容接口直接调试。
 - 初始化计划不写后端 trace。
 - SQLite 基础索引已支持 `files/chunks/entities/mentions/planning_assets/planning_edges/chunks_fts/proposals`，ChromaDB 已支持 chunk 向量索引；除 proposal workflow 状态外，其余仍是派生索引。
 - Agent Chat 写入工具不以 `base_content_hash` 作为主要安全机制。
 - `/generate` 和 `/rewrite` 仍使用单 patch 与 hash 校验；其中 `/generate mode=continue` 走 ContinueWritingGraph，`/rewrite` 走 RewriteGraph。
-- FTS5、ChromaDB 和 Hybrid RAG 已可调试检索；AgentOrchestrator、ContinueWriting、PlanningWorkflow、AgentRouter、AgentChat 和 Rewrite 已由 LangGraph `StateGraph` 执行，AgentOrchestrator 已包含受控 tool loop 和多章节写作工具，planning workflow 和 Agent Chat 已能持久化 proposal suggestions；完整 Project / World / Series / Volume / Arc / Plotline 独立规划子图、facts 时间线和完整 Consistency Reviewer 尚未实现。
+- FTS5、ChromaDB 和 Hybrid RAG 已可调试检索；AgentOrchestrator、ContinueWriting、PlanningWorkflow、AgentRouter、AgentChat 和 Rewrite 已由 LangGraph `StateGraph` 执行，AgentOrchestrator 已包含受控 tool loop 和多章节写作工具。`multi_chapter_write` 已升级为 EvidencePack + Writer + 并行 reviewer + Coordinator + PatchSafety 的 multi-agent writing v1；planning workflow 和 Agent Chat 已能持久化 proposal suggestions；完整 Project / World / Series / Volume / Arc / Plotline 独立规划子图、facts 时间线和完整 Consistency Reviewer 尚未实现。
 
 ## 故障排查
 

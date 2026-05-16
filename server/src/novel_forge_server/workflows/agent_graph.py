@@ -3,7 +3,6 @@ from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 
-from novel_forge_server.ai_tells import analyze_ai_tells
 from novel_forge_server.agent import (
     build_agent_messages,
     build_agent_route_messages,
@@ -34,20 +33,23 @@ from .agent_tools import (
     CONTROLLED_TOOL_NAMES,
     build_budget_state,
     build_chapter_file_action,
-    build_review_chapter_prompt,
-    build_write_chapter_prompt,
     budget_exceeded,
     increment_budget,
     infer_chapter_no,
     infer_next_chapter_plan,
     infer_requested_chapter_no,
-    merge_ai_tell_review_findings,
     observation_payload,
-    parse_review_chapter_result,
-    parse_write_chapter_result,
 )
+from .evidence_pack import build_evidence_pack
 from .runtime import error_payload, load_json_object, provider_result_payload, route_on_error, workflow_trace_base
 from .typing import WorkflowRuntime
+from .writing_agents import (
+    build_patch_safety_report,
+    build_review_payload,
+    coordinate_reviews,
+    run_parallel_reviewers,
+    run_writer_agent,
+)
 
 
 OrchestratorTarget = Literal[
@@ -71,13 +73,15 @@ JSON schema（新 task_plan 格式，推荐）:
     "primary_task": "planning_expand | planning_reconcile | continue_current_file | general_agent_chat | multi_chapter_write | clarify_or_unsupported",
     "goal": "用户目标",
     "subtasks": [],
-    "allowed_tools": ["retrieve_context", "write_chapter", "review_chapter", "build_file_action", "finish"],
+    "allowed_tools": ["retrieve_context", "build_evidence_pack", "write_chapter", "review_and_coordinate", "patch_safety", "build_file_action", "finish"],
     "risk_level": "low | medium | high",
     "budget": {
-      "max_steps": 12,
-      "max_model_calls": 8,
-      "max_tool_calls": 10,
-      "max_chapters": 3
+      "max_steps": 18,
+      "max_model_calls": 18,
+      "max_tool_calls": 16,
+      "max_chapters": 3,
+      "max_retry_per_chapter": 1,
+      "max_model_calls_per_chapter": 6
     },
     "required_reviewers": ["grounding", "consistency", "patch_safety"],
     "write_mode": "append | replace | create | none"
@@ -149,8 +153,12 @@ class AgentOrchestratorState(TypedDict, total=False):
     chapter_plan: list[dict[str, Any]]
     current_chapter_index: int
     current_retrieval_context: RetrieveContextResponse
+    current_evidence_pack: dict[str, Any]
     current_chapter_draft: dict[str, Any]
     current_chapter_review: dict[str, Any]
+    current_patch_safety: dict[str, Any]
+    current_chapter_run: dict[str, Any]
+    multi_agent_chapter_runs: list[dict[str, Any]]
     previous_chapter_summary: str
     final_agent_message: str
     final_status: Literal["success", "error", "partial_success"]
@@ -427,6 +435,14 @@ def orchestrator_agent_loop_controller_node(state: AgentOrchestratorState) -> di
                 return {
                     **initialized,
                     "pending_tool_call": {
+                        "tool_name": "build_evidence_pack",
+                        "tool_input": {"chapter_index": current_index, "chapter": chapter},
+                    },
+                }
+            if last_tool == "build_evidence_pack":
+                return {
+                    **initialized,
+                    "pending_tool_call": {
                         "tool_name": "write_chapter",
                         "tool_input": {"chapter_index": current_index, "chapter": chapter},
                     },
@@ -435,11 +451,19 @@ def orchestrator_agent_loop_controller_node(state: AgentOrchestratorState) -> di
                 return {
                     **initialized,
                     "pending_tool_call": {
-                        "tool_name": "review_chapter",
+                        "tool_name": "review_and_coordinate",
                         "tool_input": {"chapter_index": current_index, "chapter": chapter},
                     },
                 }
-            if last_tool == "review_chapter":
+            if last_tool == "review_and_coordinate":
+                return {
+                    **initialized,
+                    "pending_tool_call": {
+                        "tool_name": "patch_safety",
+                        "tool_input": {"chapter_index": current_index, "chapter": chapter},
+                    },
+                }
+            if last_tool == "patch_safety":
                 return {
                     **initialized,
                     "pending_tool_call": {
@@ -475,6 +499,7 @@ def initialize_agent_loop_state(state: AgentOrchestratorState) -> dict[str, Any]
         "budget_state": budget_state,
         "chapter_plan": chapter_plan,
         "current_chapter_index": 0,
+        "multi_agent_chapter_runs": [],
         "previous_chapter_summary": "",
         "final_status": "success",
         "loop_done": False,
@@ -529,10 +554,14 @@ async def orchestrator_tool_executor_node(state: AgentOrchestratorState) -> dict
             return {"tool_result": {"tool_name": tool_name, "status": "success", **result, "finish": True}}
         if tool_name == "retrieve_context":
             return await execute_agent_retrieve_context_tool(state)
+        if tool_name == "build_evidence_pack":
+            return execute_build_evidence_pack_tool(state)
         if tool_name == "write_chapter":
             return await execute_write_chapter_tool(state)
-        if tool_name == "review_chapter":
-            return await execute_review_chapter_tool(state)
+        if tool_name == "review_and_coordinate":
+            return await execute_review_and_coordinate_tool(state)
+        if tool_name == "patch_safety":
+            return execute_patch_safety_tool(state)
         if tool_name == "build_file_action":
             return execute_build_file_action_tool(state)
         if tool_name == "finish":
@@ -548,6 +577,9 @@ def orchestrator_observe_node(state: AgentOrchestratorState) -> dict[str, Any]:
         tool_name = str(tool_result.get("tool_name") or state.get("pending_tool_call", {}).get("tool_name") or "unknown")
         warnings = string_list(tool_result.get("warnings"))
         budget_state = increment_budget(state["budget_state"], tool_name)
+        model_calls = tool_result.get("model_calls")
+        if isinstance(model_calls, int) and model_calls > 1:
+            budget_state["model_calls_used"] = budget_state.get("model_calls_used", 0) + model_calls - 1
         observations = [
             *(state.get("observations") or []),
             {
@@ -588,12 +620,24 @@ def orchestrator_observe_node(state: AgentOrchestratorState) -> dict[str, Any]:
             )
         if tool_result.get("retrieval_context"):
             updates["current_retrieval_context"] = tool_result["retrieval_context"]
+        if tool_result.get("evidence_pack"):
+            evidence_pack = tool_result["evidence_pack"]
+            updates["current_evidence_pack"] = evidence_pack
+            updates["current_chapter_run"] = merge_chapter_run(
+                state.get("current_chapter_run") or {},
+                tool_result.get("chapter_run") or {},
+            )
         if tool_result.get("chapter_draft"):
             updates["current_chapter_draft"] = tool_result["chapter_draft"]
-            updates["accumulated_proposals"] = [
-                *(state.get("accumulated_proposals") or []),
-                *tool_result["chapter_draft"].get("proposal_suggestions", []),
-            ]
+            updates["current_chapter_run"] = merge_chapter_run(
+                updates.get("current_chapter_run") or state.get("current_chapter_run") or {},
+                tool_result.get("chapter_run") or {},
+            )
+            if tool_name not in {"write_chapter", "review_and_coordinate"}:
+                updates["accumulated_proposals"] = [
+                    *(state.get("accumulated_proposals") or []),
+                    *tool_result["chapter_draft"].get("proposal_suggestions", []),
+                ]
         if tool_result.get("chapter_review"):
             updates["current_chapter_review"] = tool_result["chapter_review"]
             updates["accumulated_proposals"] = [
@@ -602,16 +646,40 @@ def orchestrator_observe_node(state: AgentOrchestratorState) -> dict[str, Any]:
             ]
             if tool_result["chapter_review"].get("status") in {"warning", "fail"}:
                 updates["final_status"] = "partial_success"
+            updates["current_chapter_run"] = merge_chapter_run(
+                updates.get("current_chapter_run") or state.get("current_chapter_run") or {},
+                tool_result.get("chapter_run") or {},
+            )
+        if tool_result.get("patch_safety"):
+            updates["current_patch_safety"] = tool_result["patch_safety"]
+            updates["current_chapter_run"] = merge_chapter_run(
+                updates.get("current_chapter_run") or state.get("current_chapter_run") or {},
+                tool_result.get("chapter_run") or {},
+            )
+            if tool_result["patch_safety"].get("status") != "pass":
+                updates["final_status"] = "partial_success"
         if "action" in tool_result:
             action = tool_result.get("action")
             actions = list(state.get("accumulated_actions") or [])
             if action:
                 actions.append(action)
             updates["accumulated_actions"] = actions
-            updates["previous_chapter_summary"] = str((state.get("current_chapter_draft") or {}).get("chapter_summary") or state.get("previous_chapter_summary") or "")
+            final_draft = updates.get("current_chapter_draft") or state.get("current_chapter_draft") or {}
+            updates["previous_chapter_summary"] = str(final_draft.get("chapter_summary") or state.get("previous_chapter_summary") or "")
             updates["current_chapter_index"] = state.get("current_chapter_index", 0) + 1
+            chapter_run = merge_chapter_run(
+                updates.get("current_chapter_run") or state.get("current_chapter_run") or {},
+                tool_result.get("chapter_run") or {},
+            )
+            updates["multi_agent_chapter_runs"] = [
+                *(state.get("multi_agent_chapter_runs") or []),
+                chapter_run,
+            ]
+            updates["current_chapter_run"] = {}
             updates["current_chapter_draft"] = {}
             updates["current_chapter_review"] = {}
+            updates["current_patch_safety"] = {}
+            updates["current_evidence_pack"] = {}
         if tool_result.get("finish"):
             updates["loop_done"] = True
         return updates
@@ -642,6 +710,18 @@ def target_to_tool_name(target: str) -> str:
     return target
 
 
+def merge_chapter_run(existing: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+    if not existing:
+        return dict(update)
+    merged = dict(existing)
+    for key, value in update.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge_chapter_run(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
 async def execute_agent_retrieve_context_tool(state: AgentOrchestratorState) -> dict[str, Any]:
     tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
     request = state["request"]
@@ -668,22 +748,50 @@ async def execute_agent_retrieve_context_tool(state: AgentOrchestratorState) -> 
     }
 
 
+def execute_build_evidence_pack_tool(state: AgentOrchestratorState) -> dict[str, Any]:
+    tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
+    chapter = tool_input.get("chapter") or {}
+    evidence_pack = build_evidence_pack(
+        request=state["request"],
+        chapter=chapter,
+        retrieval_context=state.get("current_retrieval_context") or state.get("retrieval_context"),
+        previous_summary=state.get("previous_chapter_summary") or "",
+    )
+    chapter_index = tool_input.get("chapter_index", state.get("current_chapter_index", 0))
+    return {
+        "tool_result": {
+            "tool_name": "build_evidence_pack",
+            "status": "partial_success" if evidence_pack.gaps else "success",
+            "summary": "Built deterministic EvidencePack for multi-agent writing.",
+            "evidence_pack": evidence_pack.to_trace(),
+            "warnings": [gap.message for gap in evidence_pack.gaps],
+            "chapter_run": {
+                "chapter_index": chapter_index,
+                "chapter_label": chapter.get("chapter_label"),
+                "target_path": chapter.get("target_path"),
+                "evidence_pack": evidence_pack.to_trace(),
+            },
+        }
+    }
+
+
 async def execute_write_chapter_tool(state: AgentOrchestratorState) -> dict[str, Any]:
     tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
     chapter = tool_input.get("chapter") or {}
-    prompt = build_write_chapter_prompt(
-        state["request"],
-        chapter,
-        state.get("current_retrieval_context") or state.get("retrieval_context"),
-        state.get("previous_chapter_summary") or "",
+    evidence_pack = build_evidence_pack(
+        request=state["request"],
+        chapter=chapter,
+        retrieval_context=state.get("current_retrieval_context") or state.get("retrieval_context"),
+        previous_summary=state.get("previous_chapter_summary") or "",
     )
-    provider_result = await state["runtime"].provider.generate(
-        prompt,
-        model=state["runtime"].model,
-        max_output_tokens=state["runtime"].max_output_tokens,
-        temperature=0.3,
+    draft, writer_run = await run_writer_agent(
+        runtime=state["runtime"],
+        request=state["request"],
+        chapter=chapter,
+        evidence_pack=evidence_pack,
+        previous_summary=state.get("previous_chapter_summary") or "",
     )
-    draft = parse_write_chapter_result(provider_result.text, chapter)
+    chapter_index = tool_input.get("chapter_index", state.get("current_chapter_index", 0))
     return {
         "tool_result": {
             "tool_name": "write_chapter",
@@ -691,41 +799,135 @@ async def execute_write_chapter_tool(state: AgentOrchestratorState) -> dict[str,
             "summary": draft.get("chapter_summary") or "",
             "chapter_draft": draft,
             "warnings": string_list(draft.get("warnings")),
-            "token_usage": provider_result.token_usage,
-            "provider_result": provider_result_payload(provider_result, include_text=True),
+            "token_usage": writer_run.token_usage,
+            "model_calls": 1,
+            "chapter_run": {
+                "chapter_index": chapter_index,
+                "chapter_label": chapter.get("chapter_label"),
+                "target_path": chapter.get("target_path"),
+                "writer": writer_run.to_trace(),
+                "draft_v1": {
+                    "chapter_title": draft.get("chapter_title"),
+                    "chapter_summary": draft.get("chapter_summary"),
+                    "warnings": draft.get("warnings", []),
+                },
+            },
         }
     }
 
 
-async def execute_review_chapter_tool(state: AgentOrchestratorState) -> dict[str, Any]:
+async def execute_review_and_coordinate_tool(state: AgentOrchestratorState) -> dict[str, Any]:
     tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
     chapter = tool_input.get("chapter") or {}
     draft = state.get("current_chapter_draft") or {}
-    ai_tell_findings = analyze_ai_tells(str(draft.get("content") or ""))
-    prompt = build_review_chapter_prompt(
-        state["request"],
-        chapter,
-        draft,
-        state.get("current_retrieval_context") or state.get("retrieval_context"),
-        ai_tell_findings,
+    evidence_pack = build_evidence_pack(
+        request=state["request"],
+        chapter=chapter,
+        retrieval_context=state.get("current_retrieval_context") or state.get("retrieval_context"),
+        previous_summary=state.get("previous_chapter_summary") or "",
     )
-    provider_result = await state["runtime"].provider.generate(
-        prompt,
-        model=state["runtime"].model,
-        max_output_tokens=1600,
-        temperature=0.1,
+    reports = await run_parallel_reviewers(
+        runtime=state["runtime"],
+        request=state["request"],
+        chapter=chapter,
+        draft=draft,
+        evidence_pack=evidence_pack,
     )
-    review = merge_ai_tell_review_findings(parse_review_chapter_result(provider_result.text), ai_tell_findings)
+    decision = coordinate_reviews(reports, retry_count=0)
+    final_draft = draft
+    final_reports = reports
+    retry_trace = None
+    model_calls = 3
+
+    if decision.decision == "retry_once" and decision.revision_brief:
+        retry_draft, retry_writer = await run_writer_agent(
+            runtime=state["runtime"],
+            request=state["request"],
+            chapter=chapter,
+            evidence_pack=evidence_pack,
+            previous_summary=state.get("previous_chapter_summary") or "",
+            revision_brief=decision.revision_brief,
+        )
+        retry_reports = await run_parallel_reviewers(
+            runtime=state["runtime"],
+            request=state["request"],
+            chapter=chapter,
+            draft=retry_draft,
+            evidence_pack=evidence_pack,
+        )
+        retry_decision = coordinate_reviews(retry_reports, retry_count=1)
+        retry_trace = {
+            "revision_brief": decision.revision_brief.to_trace(),
+            "writer": retry_writer.to_trace(),
+            "draft_v2": {
+                "chapter_title": retry_draft.get("chapter_title"),
+                "chapter_summary": retry_draft.get("chapter_summary"),
+                "warnings": retry_draft.get("warnings", []),
+            },
+            "reviewers": {name: report.to_trace() for name, report in retry_reports.items()},
+            "coordinator": retry_decision.to_trace(),
+        }
+        final_draft = retry_draft
+        final_reports = retry_reports
+        decision = retry_decision
+        model_calls += 4
+
+    review = build_review_payload(
+        final_decision=decision,
+        reports=final_reports,
+        draft=final_draft,
+    )
+    warnings = string_list(review.get("warnings"))
+    chapter_index = tool_input.get("chapter_index", state.get("current_chapter_index", 0))
     return {
         "tool_result": {
-            "tool_name": "review_chapter",
+            "tool_name": "review_and_coordinate",
             "status": review.get("status", "warning"),
             "summary": review.get("summary") or "",
+            "chapter_draft": final_draft,
             "chapter_review": review,
-            "ai_tell_findings": ai_tell_findings,
-            "warnings": string_list(review.get("warnings")),
-            "token_usage": provider_result.token_usage,
-            "provider_result": provider_result_payload(provider_result, include_text=True),
+            "warnings": warnings,
+            "model_calls": model_calls,
+            "chapter_run": {
+                "chapter_index": chapter_index,
+                "chapter_label": chapter.get("chapter_label"),
+                "target_path": chapter.get("target_path"),
+                "reviewers": {name: report.to_trace() for name, report in reports.items()},
+                "coordinator": decision.to_trace(),
+                "retry": retry_trace,
+                "final_selected_draft": {
+                    "chapter_title": final_draft.get("chapter_title"),
+                    "chapter_summary": final_draft.get("chapter_summary"),
+                    "from_retry": retry_trace is not None,
+                },
+            },
+        }
+    }
+
+
+def execute_patch_safety_tool(state: AgentOrchestratorState) -> dict[str, Any]:
+    tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
+    chapter = tool_input.get("chapter") or {}
+    review = state.get("current_chapter_review") or {}
+    safety = build_patch_safety_report(
+        request=state["request"],
+        chapter=chapter,
+        coordinator_decision=review.get("coordinator_decision"),
+    )
+    chapter_index = tool_input.get("chapter_index", state.get("current_chapter_index", 0))
+    return {
+        "tool_result": {
+            "tool_name": "patch_safety",
+            "status": "success" if safety.get("status") == "pass" else "partial_success",
+            "summary": safety.get("summary") or "",
+            "patch_safety": safety,
+            "warnings": string_list(safety.get("warnings")),
+            "chapter_run": {
+                "chapter_index": chapter_index,
+                "chapter_label": chapter.get("chapter_label"),
+                "target_path": chapter.get("target_path"),
+                "patch_safety": safety,
+            },
         }
     }
 
@@ -733,12 +935,18 @@ async def execute_review_chapter_tool(state: AgentOrchestratorState) -> dict[str
 def execute_build_file_action_tool(state: AgentOrchestratorState) -> dict[str, Any]:
     tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
     chapter = tool_input.get("chapter") or {}
-    action, warnings = build_chapter_file_action(
-        state["request"],
-        chapter,
-        state.get("current_chapter_draft") or {},
-        state.get("current_chapter_review") or {},
-    )
+    safety = state.get("current_patch_safety") or {}
+    if safety.get("status") != "pass":
+        action = None
+        warnings = string_list(safety.get("warnings")) or ["PatchSafety did not allow chapter action."]
+    else:
+        action, warnings = build_chapter_file_action(
+            state["request"],
+            chapter,
+            state.get("current_chapter_draft") or {},
+            state.get("current_chapter_review") or {},
+        )
+    chapter_index = tool_input.get("chapter_index", state.get("current_chapter_index", 0))
     return {
         "tool_result": {
             "tool_name": "build_file_action",
@@ -746,6 +954,13 @@ def execute_build_file_action_tool(state: AgentOrchestratorState) -> dict[str, A
             "summary": getattr(action, "summary", "") if action else "",
             "action": action,
             "warnings": warnings,
+            "chapter_run": {
+                "chapter_index": chapter_index,
+                "chapter_label": chapter.get("chapter_label"),
+                "target_path": chapter.get("target_path"),
+                "action": action.model_dump() if action else None,
+                "action_warnings": warnings,
+            },
         }
     }
 
@@ -1265,7 +1480,15 @@ def _legacy_target(payload: dict, request: AgentChatRequest) -> str:
 
 
 def _default_budget() -> dict[str, int]:
-    return {"max_steps": 12, "max_model_calls": 8, "max_tool_calls": 10, "max_chapters": 3, "max_retrieval_calls": 5}
+    return {
+        "max_steps": 18,
+        "max_model_calls": 18,
+        "max_tool_calls": 16,
+        "max_chapters": 3,
+        "max_retrieval_calls": 5,
+        "max_retry_per_chapter": 1,
+        "max_model_calls_per_chapter": 6,
+    }
 
 
 def _apply_risk_gate(task_plan: dict[str, Any], request: AgentChatRequest) -> dict[str, Any]:
@@ -1694,6 +1917,13 @@ def build_orchestrator_trace_payload(state: AgentOrchestratorState) -> dict[str,
                 "actions": len(state.get("accumulated_actions") or []),
                 "proposal_suggestions": len(state.get("accumulated_proposals") or []),
             },
+        },
+        "multi_agent": {
+            "version": "writing-v1",
+            "chapter_runs": [
+                *(state.get("multi_agent_chapter_runs") or []),
+                *([state.get("current_chapter_run")] if state.get("current_chapter_run") else []),
+            ],
         },
         "executor": {
             "trace_id": state.get("executor_trace_id"),
