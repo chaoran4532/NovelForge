@@ -20,10 +20,15 @@ from novel_forge_server.schemas import (
     WritePolicy,
 )
 from novel_forge_server.workflows.agent_graph import (
-    AgentChatState,
-    AgentOrchestratorState,
     build_agent_chat_state_graph,
-    build_agent_route_state_graph,
+    build_agent_orchestrator_state_graph,
+    default_plan_summary,
+    infer_chapter_no,
+    infer_planning_mode,
+    infer_requested_chapter_no,
+    is_continue_request,
+    is_multi_chapter_request,
+    is_reconcile_request,
     last_user_message,
 )
 from novel_forge_server.workflows.consistency_graph import build_consistency_check_graph
@@ -46,70 +51,57 @@ class SystemState(TypedDict, total=False):
     chat_response: AgentChatResponse
 
     executor_trace_id: str | None
+    executor_trace: dict[str, Any] | None
     executor_provider_result: Any
     agent_response: AgentChatResponse
     error: Exception
 
 
-def build_system_graph():
-    continue_graph = build_continue_writing_state_graph()
-    planning_graph = build_planning_workflow_graph()
-    agent_chat_graph = build_agent_chat_state_graph()
-    rewrite_graph = build_rewrite_state_graph()
-    consistency_graph = build_consistency_check_graph()
+async def run_system_graph(
+    request: AgentChatRequest,
+    *,
+    runtime: WorkflowRuntime,
+) -> AgentChatResponse:
+    graph = build_system_graph()
+    final_state = await graph.ainvoke({"agent_request": request, "runtime": runtime})
+    return final_state["agent_response"]
 
+
+def build_system_graph():
     builder = StateGraph(SystemState)
 
     # orchestrator nodes
     builder.add_node("intake", _system_intake_node)
     builder.add_node("planner", _system_planner_node)
+    builder.add_node("risk_gate", _system_risk_gate_node)
     builder.add_node("retrieve", _system_retrieve_node)
     builder.add_node("route", _system_route_node)
     builder.add_node("response_builder", _system_response_builder_node)
     builder.add_node("save_trace", _system_save_trace_node)
     builder.add_node("error_response", _system_error_node)
 
-    # subgraph nodes
-    builder.add_node(
-        "ContinueWritingGraph",
-        continue_graph,
-        input=_continue_input,
-        output=_continue_output,
-    )
-    builder.add_node(
-        "PlanningWorkflowGraph",
-        planning_graph,
-        input=_planning_input,
-        output=_planning_output,
-    )
-    builder.add_node(
-        "AgentChatGraph",
-        agent_chat_graph,
-        input=_chat_input,
-        output=_chat_output,
-    )
-    builder.add_node(
-        "RewriteGraph",
-        rewrite_graph,
-        input=_rewrite_input,
-        output=_rewrite_output,
-    )
-    builder.add_node(
-        "ConsistencyCheckGraph",
-        consistency_graph,
-        input=_consistency_input,
-        output=_consistency_output,
-    )
+    # subgraph wrapper nodes
+    builder.add_node("ContinueWritingGraph", _continue_node)
+    builder.add_node("PlanningWorkflowGraph", _planning_node)
+    builder.add_node("AgentChatGraph", _chat_node)
+    builder.add_node("AgentOrchestratorGraph", _orchestrator_node)
+    builder.add_node("RewriteGraph", _rewrite_node)
+    builder.add_node("ConsistencyCheckGraph", _consistency_node)
 
     # edges
     builder.add_edge(START, "intake")
     builder.add_conditional_edges(
         "intake",
-        lambda s: route_on_error(s, "planner"),
-        {"planner": "planner", "error_response": "error_response"},
+        _route_after_system_intake,
+        {"planner": "planner", "risk_gate": "risk_gate", "error_response": "error_response"},
     )
     builder.add_conditional_edges(
         "planner",
+        lambda s: route_on_error(s, "risk_gate"),
+        {"risk_gate": "risk_gate", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "risk_gate",
         lambda s: route_on_error(s, "retrieve"),
         {"retrieve": "retrieve", "error_response": "error_response"},
     )
@@ -126,6 +118,7 @@ def build_system_graph():
             "ContinueWritingGraph": "ContinueWritingGraph",
             "PlanningWorkflowGraph": "PlanningWorkflowGraph",
             "AgentChatGraph": "AgentChatGraph",
+            "AgentOrchestratorGraph": "AgentOrchestratorGraph",
             "RewriteGraph": "RewriteGraph",
             "ConsistencyCheckGraph": "ConsistencyCheckGraph",
             "response_builder": "response_builder",
@@ -143,6 +136,11 @@ def build_system_graph():
     )
     builder.add_conditional_edges(
         "AgentChatGraph",
+        lambda s: route_on_error(s, "response_builder"),
+        {"response_builder": "response_builder", "error_response": "error_response"},
+    )
+    builder.add_conditional_edges(
+        "AgentOrchestratorGraph",
         lambda s: route_on_error(s, "response_builder"),
         {"response_builder": "response_builder", "error_response": "error_response"},
     )
@@ -174,11 +172,11 @@ ORCHESTRATOR_SYSTEM_PROMPT = """你是 NovelForge 的 Agent Orchestrator。
 只输出 JSON 对象，不要输出 Markdown 代码块。JSON schema:
 {
   "task_plan": {
-    "primary_task": "continue_current_file | planning_expand | planning_reconcile | general_agent_chat | rewrite | consistency_check | clarify_or_unsupported",
+    "primary_task": "continue_current_file | planning_expand | planning_reconcile | general_agent_chat | multi_chapter_write | rewrite | consistency_check | clarify_or_unsupported",
     "planning_mode": "chapter_to_scene_list | scene_list_to_beats | null",
     "risk_level": "low | medium | high",
     "required_reviewers": ["grounding", "consistency", "patch_safety"],
-    "write_mode": "append | replace | none"
+    "write_mode": "append | replace | create | none"
   },
   "user_prompt": "转发给目标 workflow 的补充要求",
   "summary": "一句中文计划摘要",
@@ -201,6 +199,7 @@ ORCHESTRATOR_SYSTEM_PROMPT = """你是 NovelForge 的 Agent Orchestrator。
 def _system_intake_node(state: SystemState) -> dict[str, Any]:
     request = state["agent_request"]
     try:
+        deterministic_plan = _deterministic_system_plan(request)
         visible_files = "\n".join(f"- {p}" for p in request.vault_files[:200]) or "(未提供)"
         latest = last_user_message(request)
         content = f"""最后一条用户消息：
@@ -223,7 +222,18 @@ def _system_intake_node(state: SystemState) -> dict[str, Any]:
         ]
     except Exception as exc:
         return {"error": exc}
-    return {"planner_prompt": prompt}
+    payload: dict[str, Any] = {"planner_prompt": prompt}
+    if deterministic_plan:
+        payload["plan"] = deterministic_plan
+    return payload
+
+
+def _route_after_system_intake(state: SystemState) -> str:
+    if state.get("error"):
+        return "error_response"
+    if state.get("plan"):
+        return "risk_gate"
+    return "planner"
 
 
 async def _system_planner_node(state: SystemState) -> dict[str, Any]:
@@ -240,6 +250,22 @@ async def _system_planner_node(state: SystemState) -> dict[str, Any]:
     except Exception as exc:
         return {"error": exc}
     return {"planner_result": planner_result, "plan": plan}
+
+
+def _system_risk_gate_node(state: SystemState) -> dict[str, Any]:
+    try:
+        plan = dict(state["plan"])
+        task_plan = dict(plan.get("task_plan") or _task_plan_from_system_plan(plan))
+        gated = _apply_system_risk_gate(task_plan, state["agent_request"])
+        plan["task_plan"] = gated
+        plan["risk_gate"] = {
+            "risk_level": gated.get("risk_level", "medium"),
+            "write_mode": gated.get("write_mode", "none"),
+            "required_reviewers": gated.get("required_reviewers", []),
+        }
+    except Exception as exc:
+        return {"error": exc}
+    return {"plan": plan}
 
 
 async def _system_retrieve_node(state: SystemState) -> dict[str, Any]:
@@ -275,11 +301,27 @@ def _parse_system_plan(raw_text: str, request: AgentChatRequest, *, token_usage:
     payload = load_json_object(raw_text)
     target: str = "general_agent_chat"
     planning_mode = None
+    warnings: list[str] = []
     if payload:
         task_plan = payload.get("task_plan") or {}
         target = task_plan.get("primary_task") or payload.get("target_workflow") or "general_agent_chat"
         planning_mode = task_plan.get("planning_mode") or payload.get("planning_mode")
     text = last_user_message(request)
+    if target not in {
+        "continue_current_file",
+        "planning_expand",
+        "planning_reconcile",
+        "general_agent_chat",
+        "rewrite",
+        "consistency_check",
+        "multi_chapter_write",
+        "clarify_or_unsupported",
+    }:
+        warnings.append(f"Unsupported planner workflow {target}; falling back to Agent Chat.")
+        target = "general_agent_chat"
+    confidence = payload.get("confidence") if payload else None
+    if not isinstance(confidence, int | float):
+        confidence = None
     if any(kw in text for kw in ("继续写", "续写", "往后写")):
         target = "continue_current_file"
     if any(kw in text for kw in ("/reconcile", "对齐规划", "反向同步")):
@@ -288,16 +330,36 @@ def _parse_system_plan(raw_text: str, request: AgentChatRequest, *, token_usage:
         target, planning_mode = "planning_expand", "chapter_to_scene_list"
     if "/expand beats" in text or "拆成节拍" in text:
         target, planning_mode = "planning_expand", "scene_list_to_beats"
+    if "/check" in text or "一致性检查" in text or "检查事实" in text:
+        target = "consistency_check"
+    explicit_target = _explicit_chapter_target(request)
+    if explicit_target:
+        target = explicit_target
+    elif is_multi_chapter_request(text) or _is_next_chapter_request(text):
+        target = "multi_chapter_write"
     if request.mode == "rewrite" if hasattr(request, 'mode') else False:
         target = "rewrite"
+    if confidence is not None and confidence < 0.55 and target not in {"general_agent_chat", "clarify_or_unsupported"}:
+        target = "general_agent_chat"
+        planning_mode = None
+        warnings.append("Orchestrator planner confidence was low; falling back to Agent Chat.")
+    if payload:
+        warnings.extend(str(w) for w in payload.get("warnings") or [] if w)
+    if target in {"planning_expand", "planning_reconcile", "continue_current_file", "multi_chapter_write", "rewrite"} and not _has_active_file(request):
+        target = "clarify_or_unsupported"
+        planning_mode = None
+        warnings.append("Selected workflow needs an active Markdown file; asking the user for context.")
+    task_plan = _task_plan_from_target(target, text, planning_mode)
     return {
         "target_workflow": target,
+        "task_plan": task_plan,
         "planning_mode": planning_mode,
         "user_prompt": str(payload.get("user_prompt") or text) if payload else text,
-        "summary": str(payload.get("summary") or "") if payload else "",
-        "confidence": payload.get("confidence") if payload else None,
+        "summary": str(payload.get("summary") or default_plan_summary(target, planning_mode)) if payload else default_plan_summary(target, planning_mode),
+        "confidence": confidence,
         "raw": payload or {},
-        "warnings": [],
+        "warnings": warnings,
+        "token_usage": token_usage,
     }
 
 
@@ -307,15 +369,21 @@ def _system_response_builder_node(state: SystemState) -> dict[str, Any]:
     gen_response = state.get("gen_response")
     planning_response = state.get("planning_response")
     chat_response = state.get("chat_response")
+    agent_response = state.get("agent_response")
     retrieval_context = state.get("retrieval_context")
     request = state["agent_request"]
 
+    if agent_response:
+        return {"agent_response": _agent_response_with_system_plan(request, agent_response, retrieval_context, plan)}
     if target == "continue_current_file" and gen_response:
         return {"agent_response": _gen_response_to_agent(request, gen_response)}
+    if target == "rewrite" and gen_response:
+        return {"agent_response": _gen_response_to_agent(request, gen_response)}
     if target in ("planning_expand", "planning_reconcile") and planning_response:
-        return {"agent_response": _planning_response_to_agent(request, planning_response)}
+        response = _planning_response_to_agent(request, planning_response)
+        return {"agent_response": _agent_response_with_system_plan(request, response, retrieval_context, plan)}
     if chat_response:
-        return {"agent_response": chat_response}
+        return {"agent_response": _agent_response_with_system_plan(request, chat_response, retrieval_context, plan)}
     return {
         "agent_response": AgentChatResponse(
             status="partial_success",
@@ -333,6 +401,12 @@ def _system_response_builder_node(state: SystemState) -> dict[str, Any]:
 def _system_save_trace_node(state: SystemState) -> dict[str, Any]:
     runtime = state["runtime"]
     request = state["agent_request"]
+    executor_trace = state.get("executor_trace") or {}
+    delegated_fields = {
+        key: executor_trace[key]
+        for key in ("agent_loop", "multi_agent", "executor")
+        if isinstance(executor_trace, dict) and key in executor_trace
+    }
     runtime.trace_store.save(
         {
             **workflow_trace_base(
@@ -344,6 +418,14 @@ def _system_save_trace_node(state: SystemState) -> dict[str, Any]:
             ),
             "plan": state.get("plan"),
             "selected_workflow": state.get("plan", {}).get("target_workflow"),
+            "warnings": state.get("plan", {}).get("warnings", []),
+            "risk_gate": state.get("plan", {}).get("risk_gate"),
+            "retrieval_context": state.get("retrieval_context").model_dump() if state.get("retrieval_context") else None,
+            "executor": {
+                "trace_id": state.get("executor_trace_id"),
+                "trace": state.get("executor_trace"),
+            },
+            **delegated_fields,
             "response": state["agent_response"].model_dump(),
         },
         trace_id=request.request_id,
@@ -380,6 +462,8 @@ def _route_to_subgraph(state: SystemState) -> str:
         return "PlanningWorkflowGraph"
     if target == "general_agent_chat":
         return "AgentChatGraph"
+    if target == "multi_chapter_write":
+        return "AgentOrchestratorGraph"
     if target == "rewrite":
         return "RewriteGraph"
     if target == "consistency_check":
@@ -388,6 +472,11 @@ def _route_to_subgraph(state: SystemState) -> str:
 
 
 # ─── state mappers ─────────────────────────────────────────────────────
+
+async def _continue_node(state: SystemState) -> dict[str, Any]:
+    result = await build_continue_writing_state_graph().ainvoke(_continue_input(state))
+    return _continue_output(state, result)
+
 
 def _continue_input(state: SystemState) -> dict[str, Any]:
     runtime = state["runtime"]
@@ -408,8 +497,20 @@ def _continue_input(state: SystemState) -> dict[str, Any]:
 def _continue_output(state: SystemState, result: dict[str, Any]) -> dict[str, Any]:
     gen_response = result.get("response")
     if gen_response:
-        return {"gen_response": gen_response, "retrieval_context": gen_response.retrieval_context or state.get("retrieval_context")}
+        child_trace_id = getattr(gen_response, "trace_id", None)
+        child_trace = state["runtime"].trace_store.get(child_trace_id) if child_trace_id else None
+        return {
+            "gen_response": gen_response,
+            "retrieval_context": gen_response.retrieval_context or state.get("retrieval_context"),
+            "executor_trace_id": child_trace_id,
+            "executor_trace": child_trace,
+        }
     return {}
+
+
+async def _planning_node(state: SystemState) -> dict[str, Any]:
+    result = await build_planning_workflow_graph().ainvoke(_planning_input(state))
+    return _planning_output(state, result)
 
 
 def _planning_input(state: SystemState) -> dict[str, Any]:
@@ -421,7 +522,7 @@ def _planning_input(state: SystemState) -> dict[str, Any]:
 
     if target == "planning_expand":
         req = PlanningExpandRequest(
-            request_id=f"{request.request_id}-planning",
+            request_id=f"{request.request_id}-planning-expand",
             mode=planning_mode,
             current_file=request.current_file or "",
             current_file_content=request.active_file_content or "",
@@ -432,7 +533,7 @@ def _planning_input(state: SystemState) -> dict[str, Any]:
         )
     else:
         req = PlanningReconcileRequest(
-            request_id=f"{request.request_id}-planning",
+            request_id=f"{request.request_id}-planning-reconcile",
             current_file=request.current_file or "",
             current_file_content=request.active_file_content or "",
             current_file_hash=request.active_file_hash or "",
@@ -454,8 +555,15 @@ def _planning_input(state: SystemState) -> dict[str, Any]:
 def _planning_output(state: SystemState, result: dict[str, Any]) -> dict[str, Any]:
     response = result.get("response")
     if response:
-        return {"planning_response": response}
+        child_trace_id = getattr(response, "trace_id", None)
+        child_trace = state["runtime"].trace_store.get(child_trace_id) if child_trace_id else None
+        return {"planning_response": response, "executor_trace_id": child_trace_id, "executor_trace": child_trace}
     return {}
+
+
+async def _chat_node(state: SystemState) -> dict[str, Any]:
+    result = await build_agent_chat_state_graph().ainvoke(_chat_input(state))
+    return _chat_output(state, result)
 
 
 def _chat_input(state: SystemState) -> dict[str, Any]:
@@ -471,8 +579,38 @@ def _chat_input(state: SystemState) -> dict[str, Any]:
 def _chat_output(state: SystemState, result: dict[str, Any]) -> dict[str, Any]:
     response = result.get("response")
     if response:
-        return {"chat_response": response}
+        child_trace_id = getattr(response, "trace_id", None)
+        child_trace = state["runtime"].trace_store.get(child_trace_id) if child_trace_id else None
+        return {"chat_response": response, "executor_trace_id": child_trace_id, "executor_trace": child_trace}
     return {}
+
+
+async def _orchestrator_node(state: SystemState) -> dict[str, Any]:
+    result = await build_agent_orchestrator_state_graph().ainvoke(_orchestrator_input(state))
+    return _orchestrator_output(state, result)
+
+
+def _orchestrator_input(state: SystemState) -> dict[str, Any]:
+    runtime = state["runtime"]
+    request = state["agent_request"]
+    return {
+        "request": request.model_copy(update={"request_id": f"{request.request_id}-orchestrator"}),
+        "runtime": runtime,
+    }
+
+
+def _orchestrator_output(state: SystemState, result: dict[str, Any]) -> dict[str, Any]:
+    response = result.get("response")
+    if response:
+        child_trace_id = getattr(response, "trace_id", None)
+        child_trace = state["runtime"].trace_store.get(child_trace_id) if child_trace_id else None
+        return {"chat_response": response, "executor_trace_id": child_trace_id, "executor_trace": child_trace}
+    return {}
+
+
+async def _rewrite_node(state: SystemState) -> dict[str, Any]:
+    result = await build_rewrite_state_graph().ainvoke(_rewrite_input(state))
+    return _rewrite_output(state, result)
 
 
 def _rewrite_input(state: SystemState) -> dict[str, Any]:
@@ -499,8 +637,15 @@ def _rewrite_input(state: SystemState) -> dict[str, Any]:
 def _rewrite_output(state: SystemState, result: dict[str, Any]) -> dict[str, Any]:
     gen_response = result.get("response")
     if gen_response:
-        return {"gen_response": gen_response}
+        child_trace_id = getattr(gen_response, "trace_id", None)
+        child_trace = state["runtime"].trace_store.get(child_trace_id) if child_trace_id else None
+        return {"gen_response": gen_response, "executor_trace_id": child_trace_id, "executor_trace": child_trace}
     return {}
+
+
+async def _consistency_node(state: SystemState) -> dict[str, Any]:
+    result = await build_consistency_check_graph().ainvoke(_consistency_input(state))
+    return _consistency_output(state, result)
 
 
 def _consistency_input(state: SystemState) -> dict[str, Any]:
@@ -521,6 +666,8 @@ def _consistency_input(state: SystemState) -> dict[str, Any]:
 def _consistency_output(state: SystemState, result: dict[str, Any]) -> dict[str, Any]:
     response = result.get("response")
     if response:
+        child_trace_id = getattr(response, "trace_id", None)
+        child_trace = state["runtime"].trace_store.get(child_trace_id) if child_trace_id else None
         return {"agent_response": AgentChatResponse(
             status=response.status,
             conversation_id=state["agent_request"].conversation_id or state["agent_request"].request_id,
@@ -529,7 +676,7 @@ def _consistency_output(state: SystemState, result: dict[str, Any]) -> dict[str,
             warnings=response.warnings,
             trace_id=state["agent_request"].request_id,
             retrieval_context=response.retrieval_context,
-        )}
+        ), "executor_trace_id": child_trace_id, "executor_trace": child_trace}
     return {}
 
 
@@ -552,6 +699,191 @@ def _build_continue_gen_request(state: SystemState) -> GenerationRequest:
         write_policy=WritePolicy(link_density="light"),
         base_content_hash=request.active_file_hash or "",
         max_output_tokens=request.max_output_tokens,
+    )
+
+
+def _deterministic_system_plan(request: AgentChatRequest) -> dict[str, Any] | None:
+    text = last_user_message(request)
+    lowered = text.lower()
+    target: str | None = None
+    planning_mode: str | None = None
+    summary: str | None = None
+
+    if "/expand scenes" in lowered:
+        target, planning_mode = "planning_expand", "chapter_to_scene_list"
+    elif "/expand beats" in lowered:
+        target, planning_mode = "planning_expand", "scene_list_to_beats"
+    elif "/reconcile" in lowered:
+        target = "planning_reconcile"
+    elif "/check" in lowered:
+        target = "consistency_check"
+    elif lowered.strip().startswith("/continue"):
+        target = "continue_current_file"
+    else:
+        explicit_target = _explicit_chapter_target(request)
+        if explicit_target:
+            target = explicit_target
+            summary = _explicit_chapter_summary(request) if explicit_target == "clarify_or_unsupported" else None
+    if target is None and (is_multi_chapter_request(text) or _is_next_chapter_request(text)):
+        target = "multi_chapter_write"
+    elif _is_write_like_request(text) and not _has_active_file(request):
+        target = "clarify_or_unsupported"
+
+    if target is None:
+        return None
+    if target == "planning_expand" and planning_mode is None:
+        planning_mode = infer_planning_mode(text)
+    if target in {"planning_expand", "planning_reconcile", "continue_current_file", "multi_chapter_write"} and not _has_active_file(request):
+        target = "clarify_or_unsupported"
+        planning_mode = None
+
+    task_plan = _task_plan_from_target(target, text, planning_mode)
+    return {
+        "target_workflow": target,
+        "task_plan": task_plan,
+        "planning_mode": planning_mode,
+        "user_prompt": text,
+        "summary": summary or default_plan_summary(target, planning_mode),
+        "confidence": 1.0,
+        "warnings": [],
+        "raw": {"router": "deterministic"},
+    }
+
+
+def _task_plan_from_system_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    return _task_plan_from_target(
+        str(plan.get("target_workflow") or "general_agent_chat"),
+        str(plan.get("user_prompt") or ""),
+        plan.get("planning_mode"),
+    )
+
+
+def _task_plan_from_target(target: str, user_prompt: str, planning_mode: str | None) -> dict[str, Any]:
+    write_mode = (
+        "append"
+        if target == "continue_current_file"
+        else "replace"
+        if target in {"planning_reconcile", "rewrite"}
+        else "create"
+        if target == "multi_chapter_write"
+        else "none"
+    )
+    risk_level = "low" if target in {"general_agent_chat", "consistency_check"} else "medium"
+    if target == "multi_chapter_write":
+        risk_level = "high"
+    return {
+        "primary_task": target,
+        "goal": user_prompt,
+        "subtasks": [],
+        "allowed_tools": [],
+        "risk_level": risk_level,
+        "budget": {
+            "max_steps": 18,
+            "max_model_calls": 18,
+            "max_tool_calls": 16,
+            "max_chapters": 3,
+            "max_retrieval_calls": 5,
+            "max_retry_per_chapter": 1,
+            "max_model_calls_per_chapter": 6,
+        },
+        "required_reviewers": [],
+        "write_mode": write_mode,
+        "planning_mode": planning_mode,
+    }
+
+
+def _apply_system_risk_gate(task_plan: dict[str, Any], request: AgentChatRequest) -> dict[str, Any]:
+    primary = str(task_plan.get("primary_task") or "general_agent_chat")
+    risk_level = str(task_plan.get("risk_level") or "medium")
+    if risk_level not in {"low", "medium", "high"}:
+        risk_level = "medium"
+    required = {str(item) for item in task_plan.get("required_reviewers") or [] if item}
+    text = last_user_message(request)
+
+    if primary in {"continue_current_file", "rewrite"}:
+        required.add("patch_safety")
+        if risk_level == "medium":
+            required.add("grounding")
+    if primary in {"planning_reconcile", "consistency_check"}:
+        required.add("consistency")
+    if primary == "multi_chapter_write":
+        risk_level = "high"
+        required.update({"grounding", "consistency", "patch_safety"})
+    if any(kw in text for kw in ("世界观", "世界设定", "力量体系", "魔法体系", "修炼体系", "势力", "种族")):
+        required.update({"grounding", "consistency"})
+        if risk_level == "low":
+            risk_level = "medium"
+    if any(kw in text for kw in ("新人物", "新角色", "新势力", "新设定", "新组织", "新增")):
+        required.add("consistency")
+        if risk_level == "low":
+            risk_level = "medium"
+    if risk_level == "high":
+        required.update({"grounding", "consistency", "patch_safety"})
+    if risk_level == "low" and primary == "general_agent_chat":
+        required.discard("patch_safety")
+        required.discard("grounding")
+    return {**task_plan, "risk_level": risk_level, "required_reviewers": sorted(required)}
+
+
+def _has_active_file(request: AgentChatRequest) -> bool:
+    return bool(request.current_file and request.active_file_content is not None and request.active_file_hash)
+
+
+def _is_write_like_request(text: str) -> bool:
+    return is_continue_request(text) or is_reconcile_request(text) or bool(infer_planning_mode(text)) or is_multi_chapter_request(text)
+
+
+def _explicit_chapter_target(request: AgentChatRequest) -> str | None:
+    text = last_user_message(request)
+    requested_no = infer_requested_chapter_no(text)
+    if requested_no is None:
+        return None
+    if not any(keyword in text for keyword in ("续写", "写第", "写 第", "写出第", "撰写第", "生成第", "创作第")):
+        return None
+    current_no, _ = infer_chapter_no(request.current_file or "", request.active_file_content or "")
+    if current_no is None:
+        return "clarify_or_unsupported"
+    if requested_no != current_no + 1:
+        return "clarify_or_unsupported"
+    return "multi_chapter_write"
+
+
+def _explicit_chapter_summary(request: AgentChatRequest) -> str:
+    text = last_user_message(request)
+    requested_no = infer_requested_chapter_no(text)
+    current_no, _ = infer_chapter_no(request.current_file or "", request.active_file_content or "")
+    if current_no is None:
+        return "我检测到你要写指定章节，但当前文件无法推断章节号。请打开目标章节的前一章正文后再试。"
+    if requested_no is not None and requested_no != current_no + 1:
+        return f"我检测到你要写第{requested_no:03d}章，但当前打开的是第{current_no:03d}章。请先打开第{requested_no - 1:03d}章，或改为继续写当前章节。"
+    return default_plan_summary("clarify_or_unsupported", None)
+
+
+def _is_next_chapter_request(text: str) -> bool:
+    if is_reconcile_request(text) or infer_planning_mode(text):
+        return False
+    return any(keyword in text for keyword in ("写下一章", "写下章", "下一章", "生成下一章", "续写下一章"))
+
+
+def _agent_response_with_system_plan(
+    request: AgentChatRequest,
+    response: AgentChatResponse,
+    retrieval_context: RetrieveContextResponse | None,
+    plan: dict[str, Any],
+) -> AgentChatResponse:
+    summary = str(plan.get("summary") or default_plan_summary(plan.get("target_workflow", ""), plan.get("planning_mode")))
+    message = response.assistant_message.strip()
+    if summary and message and not message.startswith(summary):
+        message = f"{summary}\n\n{message}"
+    elif summary and not message:
+        message = summary
+    return response.model_copy(
+        update={
+            "trace_id": request.request_id,
+            "conversation_id": request.conversation_id or request.request_id,
+            "assistant_message": message,
+            "retrieval_context": response.retrieval_context or retrieval_context,
+        }
     )
 
 

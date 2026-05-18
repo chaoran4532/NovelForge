@@ -11,6 +11,7 @@ from novel_forge_server.workflows.agent_graph import (
     build_agent_route_state_graph,
 )
 from novel_forge_server.workflows.rewrite_graph import build_rewrite_state_graph
+from novel_forge_server.workflows.system_graph import build_system_graph
 from novel_forge_server.planning_workflow import build_planning_workflow_graph
 
 
@@ -75,6 +76,7 @@ def override_settings(tmp_path):
 
 
 def test_langgraph_entrypoints_compile():
+    assert build_system_graph().name == "SystemGraph"
     assert build_agent_orchestrator_state_graph().name == "AgentOrchestratorGraph"
     assert build_planning_workflow_graph().name == "PlanningWorkflowGraph"
     assert build_agent_route_state_graph().name == "AgentRouterGraph"
@@ -141,11 +143,11 @@ def test_agent_chat_endpoint_runs_langgraph_and_saves_trace(tmp_path, monkeypatc
         assert payload["status"] == "success"
         assert payload["actions"][0]["base_content_hash"] == "hash-current"
         trace = json.loads((tmp_path / "traces" / "agent-chat-graph.json").read_text(encoding="utf-8"))
-        assert trace["runner"] == {"engine": "langgraph", "graph": "AgentOrchestratorGraph"}
-        assert trace["workflow"] == "agent_orchestrator"
+        assert trace["runner"] == {"engine": "langgraph", "graph": "SystemGraph"}
+        assert trace["workflow"] == "system"
         assert trace["selected_workflow"] == "general_agent_chat"
         assert trace["retrieval_context"]["trace_id"] == "agent-chat-graph-orchestrator-retrieval"
-        assert trace["executor"]["trace_id"] == "agent-chat-graph-general"
+        assert trace["executor"]["trace_id"] == "agent-chat-graph-chat"
         assert trace["response"]["actions"][0]["target_path"] == "正文/第001章.md"
     finally:
         app.dependency_overrides.clear()

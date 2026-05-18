@@ -341,7 +341,7 @@ cd server && uv run python scripts/generate_langgraph_mermaid.py
 - 普通自然语言“帮我润色当前段落”是否只调用 `/agent/chat`，并走普通 Agent Chat 子图。
 - `/planning/expand` 和 `/planning/reconcile` trace 是否包含 LangGraph runner、request、retrieval context、prompt、provider result 和 response。
 - `/agent/chat`、`/agent/route` 和 `/rewrite` trace 是否包含 LangGraph runner、graph 名称、stages 和原有 viewer 可读字段。
-- 自然语言触发规划 workflow 时，开发模式是否展示 `AgentOrchestratorGraph` trace，并能看到 planner、selected workflow、retrieval context、executor result 和 final response。
+- 自然语言触发规划 workflow 时，开发模式是否展示 `SystemGraph` trace，并能看到 planner、risk_gate、selected workflow、retrieval context、executor trace 和 final response。
 - `/agent/chat`、`/generate mode=continue` 或 `/planning/reconcile` 返回 proposal suggestions 后，`/proposals/list` 是否能看到 pending proposal，且 response / trace 中包含 `proposal_id` 和 `persisted_proposals`。
 - 打开 `NovelForge Proposals` 面板后是否能刷新 pending proposals、拒绝 proposal；有 `accept_actions` 时是否先弹出授权再写入 Markdown，并把写入路径加入 dirty sync 队列。
 - 无自动 `accept_actions` 的 proposal 是否能清楚显示“无自动写入动作”，并允许仅标记 accepted / rejected。
@@ -355,12 +355,12 @@ cd server && uv run python scripts/generate_langgraph_mermaid.py
 
 - 后端不直接写 vault。
 - Agent Chat 当前不是流式响应。
-- Agent Chat 开发模式显示请求完成后的 Orchestrator workflow trace，其中包含 `agent_loop.steps`；多章节写作还包含 `multi_agent.chapter_runs`。它仍不显示实时执行事件流，`/agent/route` trace 只用于兼容接口直接调试。
+- Agent Chat 开发模式显示请求完成后的 SystemGraph workflow trace；多章节写作会合并委托 Orchestrator 的 `agent_loop.steps` 和 `multi_agent.chapter_runs`。它仍不显示实时执行事件流，`/agent/route` trace 只用于兼容接口直接调试。
 - 初始化计划不写后端 trace。
 - SQLite 基础索引已支持 `files/chunks/entities/mentions/planning_assets/planning_edges/chunks_fts/proposals`，ChromaDB 已支持 chunk 向量索引；除 proposal workflow 状态外，其余仍是派生索引。
 - Agent Chat 写入工具不以 `base_content_hash` 作为主要安全机制。
 - `/generate` 和 `/rewrite` 仍使用单 patch 与 hash 校验；其中 `/generate mode=continue` 走 ContinueWritingGraph，`/rewrite` 走 RewriteGraph。
-- FTS5、ChromaDB 和 Hybrid RAG 已可调试检索；AgentOrchestrator、ContinueWriting、PlanningWorkflow、AgentRouter、AgentChat 和 Rewrite 已由 LangGraph `StateGraph` 执行，AgentOrchestrator 已包含受控 tool loop 和多章节写作工具。`multi_chapter_write` 已升级为 EvidencePack + Writer + 并行 reviewer + Coordinator + PatchSafety 的 multi-agent writing v1；planning workflow 和 Agent Chat 已能持久化 proposal suggestions；完整 Project / World / Series / Volume / Arc / Plotline 独立规划子图、facts 时间线和完整 Consistency Reviewer 尚未实现。
+- FTS5、ChromaDB 和 Hybrid RAG 已可调试检索；SystemGraph、AgentOrchestrator、ContinueWriting、PlanningWorkflow、ConsistencyCheck、AgentRouter、AgentChat 和 Rewrite 已由 LangGraph `StateGraph` 执行。`/agent/chat` 进入 SystemGraph；`multi_chapter_write` 过渡期委托 AgentOrchestrator，并已升级为 EvidencePack + Writer + 并行 reviewer + Coordinator + PatchSafety 的 multi-agent writing v1；planning workflow 和 Agent Chat 已能持久化 proposal suggestions；完整 ContextPolicy / WritingGraph、Project / World / Series / Volume / Arc / Plotline 独立规划子图、facts 时间线和完整 Consistency Reviewer 尚未实现。
 
 ## 故障排查
 

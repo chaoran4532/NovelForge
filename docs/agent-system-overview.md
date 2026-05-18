@@ -16,21 +16,19 @@ graph TB
         api["独立 API 端点<br/>/generate /rewrite /planning/expand 等"]
     end
 
-    subgraph Orchestrator["AgentOrchestratorGraph"]
-        intake["request_intake<br/>接收请求，构建 prompt"]
-        planner["planner<br/>LLM 解析意图 → task_plan<br/>含 primary_task / risk_level / budget / tools"]
+    subgraph Orchestrator["SystemGraph"]
+        intake["intake<br/>接收请求，规则优先识别明确意图"]
+        planner["planner<br/>仅在歧义请求中用 LLM 抽取 task_plan"]
         risk_gate["risk gate<br/>根据 risk_level + 任务类型<br/>确定 required_reviewers"]
-        retrieve["retrieve_context<br/>HybridRetriever"]
-        loop["agent_loop_controller<br/>选择受控工具"]
-        tool["tool_executor<br/>执行白名单工具"]
-        observe["observe<br/>记录 observation / actions / proposals"]
-        should_continue["should_continue<br/>预算 / 完成条件"]
+        retrieve["retrieve<br/>HybridRetriever"]
+        route["route<br/>分发到受控子 Graph"]
     end
 
     subgraph SubGraphs["受控子 Graph"]
         continue_w["ContinueWritingGraph<br/>续写正文"]
         planning["PlanningWorkflowGraph<br/>规划扩展 / 反向对齐"]
         agent_chat["AgentChatGraph<br/>自由对话 + 文件操作"]
+        writing_orch["AgentOrchestratorGraph<br/>过渡期多章节写作委托"]
         consistency["ConsistencyCheckGraph<br/>事实一致性检查"]
         rewrite["RewriteGraph<br/>选区改写"]
     end
@@ -44,23 +42,26 @@ graph TB
     end
 
     chat --> intake
-    slash -->|"作为普通消息进入 planner"| planner
+    slash -->|"作为普通消息进入规则优先 intake"| intake
     api --> continue_w
     api --> rewrite
     api --> planning
     api --> consistency
 
-    intake --> planner --> risk_gate --> retrieve --> loop
-    loop --> tool --> observe --> should_continue
-    should_continue -->|"continue"| loop
-    should_continue -->|"finish"| User
-    tool -->|"continue_current_file"| continue_w
-    tool -->|"planning_expand / planning_reconcile"| planning
-    tool -->|"agent_chat"| agent_chat
+    intake -->|"明确命令"| risk_gate
+    intake -->|"歧义自然语言"| planner --> risk_gate
+    risk_gate --> retrieve --> route
+    route -->|"continue_current_file"| continue_w
+    route -->|"planning_expand / planning_reconcile"| planning
+    route -->|"general_agent_chat"| agent_chat
+    route -->|"multi_chapter_write"| writing_orch
+    route -->|"consistency_check"| consistency
+    route -->|"rewrite"| rewrite
 
     continue_w --> hybrid
     planning --> hybrid
     agent_chat --> hybrid
+    writing_orch --> hybrid
     consistency --> hybrid
     hybrid --> sqlite
     hybrid --> chroma
@@ -68,42 +69,38 @@ graph TB
     continue_w --> provider
     planning --> provider
     agent_chat --> provider
+    writing_orch --> provider
     consistency --> provider
     rewrite --> provider
 
     continue_w --> trace
     planning --> trace
     agent_chat --> trace
+    writing_orch --> trace
     consistency --> trace
     rewrite --> trace
 ```
 
-## AgentOrchestratorGraph
+## SystemGraph
 
 ```
-request_intake → planner → retrieve_context → agent_loop_controller → tool_executor → observe → should_continue
-                                                         ↑                                  ↓
-                                                         └──────────── continue ────────────┘
-should_continue → response_builder → save_trace
-                      ↓ 所有节点 → error_response → END
+intake → [planner?] → risk_gate → retrieve → route → 子 Graph → response_builder → save_trace
+                                   ↓ 所有节点 → error_response → END
 ```
 
 | 步骤 | 说明 |
 |------|------|
-| `request_intake` | 构建 planner prompt，含当前文件、vault 列表、用户消息 |
-| `planner` | LLM 输出 `task_plan`（或兼容 `target_workflow`），含 risk_level / required_reviewers / budget / allowed_tools |
-| `risk_gate` | 非 LLM 节点，根据 risk_level + 任务类型补充 required_reviewers |
-| `retrieve_context` | 调用 HybridRetriever 获取 RAG 上下文 |
-| `agent_loop_controller` | 根据 task_plan、observations 和预算选择下一个受控工具 |
-| `tool_executor` | 执行白名单工具：retrieve_context / agent_chat / continue / planning / build_evidence_pack / write_chapter / review_and_coordinate / patch_safety / build_file_action |
-| `observe` | 标准化工具结果，累计 actions、proposal_suggestions、warnings 和 trace step |
-| `should_continue` | 根据 finish、预算和任务完成度决定继续循环或结束 |
+| `intake` | 接收请求，规则优先识别 slash、多章节、跳章、缺少当前文件等明确场景；歧义请求才进入 planner |
+| `planner` | LLM 输出 `task_plan`（或兼容 `target_workflow`），只用于自然语言歧义和参数抽取 |
+| `risk_gate` | 非 LLM 节点，根据 risk_level + 任务类型补充 required_reviewers / write_mode |
+| `retrieve` | 调用 HybridRetriever 获取顶层 RAG 上下文 |
+| `route` | 将请求分发到 ContinueWritingGraph / PlanningWorkflowGraph / AgentChatGraph / RewriteGraph / ConsistencyCheckGraph；多章节写作过渡期委托 AgentOrchestratorGraph |
 | `response_builder` | 组装最终 AgentChatResponse |
 | `save_trace` | 持久化 trace |
 
-**primary_task**：`planning_expand` / `planning_reconcile` / `continue_current_file` / `general_agent_chat` / `multi_chapter_write` / `clarify_or_unsupported`
+**primary_task**：`planning_expand` / `planning_reconcile` / `continue_current_file` / `general_agent_chat` / `multi_chapter_write` / `rewrite` / `consistency_check` / `clarify_or_unsupported`
 
-**多章节写作**：`multi_chapter_write` 会在 Orchestrator 内循环中逐章执行 `retrieve_context → build_evidence_pack → write_chapter → review_and_coordinate → patch_safety → build_file_action`。默认未明确数量时写 2 章，显式要求时最多 3 章；章节摘要写入正文文件 frontmatter 的 `summary` 字段。`review_and_coordinate` 并行运行 Continuity / PlanningAlignment / Style reviewer，并由规则优先的 Coordinator 决定通过、warning、阻断或最多一次返工。用户在第 N 章打开时输入“续写/写第 N+1 章”会作为单章写作创建下一章文件；跳章请求会返回澄清，不生成写入 action。后端仍只返回 `create_file` / `modify_file` actions，由插件授权应用。
+**过渡期多章节写作**：`multi_chapter_write` 暂时委托现有 `AgentOrchestratorGraph`，保留逐章 `retrieve_context → build_evidence_pack → write_chapter → review_and_coordinate → patch_safety → build_file_action` 能力。后续 Phase 3 会统一为 `WritingGraph`。
 
 ## ContinueWritingGraph（非线性）
 
@@ -251,7 +248,7 @@ request_planner → retrieve_context → prompt_builder → provider → respons
 ```
 User Request
     │
-    ├── /agent/chat ──→ AgentOrchestratorGraph
+    ├── /agent/chat ──→ SystemGraph
     │                       │
     │                       ├── task_plan.primary_task = "continue_current_file"
     │                       │       │
@@ -276,9 +273,13 @@ User Request
     │                       │       │
     │                       │       └──→ tool_executor(agent_chat) → AgentChatGraph
     │                       │
+    │                       ├── task_plan.primary_task = "consistency_check"
+    │                       │       │
+    │                       │       └──→ ConsistencyCheckGraph
+    │                       │
     │                       └── task_plan.primary_task = "multi_chapter_write"
     │                               │
-    │                               └──→ agent loop:
+    │                               └──→ AgentOrchestratorGraph (过渡期委托):
     │                                   retrieve_context → build_evidence_pack → write_chapter
     │                                   → review_and_coordinate → patch_safety → build_file_action
     │

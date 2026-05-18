@@ -41,9 +41,10 @@ from .schemas import (
 )
 from .trace_store import TraceStore
 from .vector_index import ChromaVectorIndex
-from .workflows.agent_graph import run_agent_orchestrator_graph, run_agent_route_graph
+from .workflows.agent_graph import run_agent_route_graph
 from .workflows.consistency_graph import run_consistency_check_graph
 from .workflows.rewrite_graph import run_rewrite_graph
+from .workflows.system_graph import run_system_graph
 from .workflows.typing import WorkflowRuntime
 
 
@@ -551,7 +552,7 @@ async def agent_chat(
         api_key=app_settings.openai_api_key,
         base_url=app_settings.openai_base_url,
     )
-    response = await run_agent_orchestrator_graph(
+    response = await run_system_graph(
         request,
         runtime=WorkflowRuntime(
             provider=provider,

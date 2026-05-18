@@ -1841,14 +1841,16 @@ agent_loop_steps / observations / budget_state
 
 ```text
 AgentOrchestratorGraph
+SystemGraph
 ContinueWritingGraph
 PlanningWorkflowGraph
+ConsistencyCheckGraph
 AgentRouterGraph
 AgentChatGraph
 RewriteGraph
 ```
 
-其中 `AgentOrchestratorGraph` 是 `/agent/chat` 的单一对话主入口，负责 request intake、planner、retrieval、受控 `plan → tool → observe` 循环、response builder 和 trace；`PlanningWorkflowGraph` 承载现有 `/planning/expand` 和 `/planning/reconcile`，并可被 Orchestrator 内部作为受控工具调用；`AgentRouterGraph` 保持 `/agent/route` 兼容和调试用途；`AgentChatGraph` 作为普通聊天子图保持 `AgentChatResponse` 兼容；`RewriteGraph` 保持 `/rewrite` patch 行为兼容。
+其中 `SystemGraph` 是 `/agent/chat` 的单一对话主入口，负责规则优先 intake、歧义 planner、risk_gate、retrieval、route、response builder 和 trace；`PlanningWorkflowGraph` 承载现有 `/planning/expand` 和 `/planning/reconcile`，并可被 SystemGraph 内部作为受控子图调用；`AgentOrchestratorGraph` 过渡期保留为 `multi_chapter_write` 委托子图；`AgentRouterGraph` 保持 `/agent/route` 兼容和调试用途；`AgentChatGraph` 作为普通聊天子图保持 `AgentChatResponse` 兼容；`RewriteGraph` 保持 `/rewrite` patch 行为兼容；`ConsistencyCheckGraph` 承载事实一致性检查。
 
 Orchestrator 内循环首批白名单工具：
 
@@ -1866,7 +1868,7 @@ build_file_action
 finish
 ```
 
-`multi_chapter_write` 不新增独立 Graph，而是在 `AgentOrchestratorGraph` 内逐章执行 `retrieve_context → build_evidence_pack → write_chapter → review_and_coordinate → patch_safety → build_file_action`。其中 `build_evidence_pack` 是确定性证据包装器；`review_and_coordinate` 并行调用 Continuity / PlanningAlignment / Style 三个专职 reviewer，再由规则优先的 Coordinator 决定通过、warning、阻断或最多一次定向返工；`patch_safety` 是规则化写入安全闸。未明确章节数时默认 2 章，显式要求时最多 3 章；章节摘要写入 `draft_chunk` 正文文件 frontmatter 的 `summary` 字段。后端仍只返回 `AgentFileAction`，插件端可用现有“本会话始终允许”复用 Write / Edit / CreateFolder 工具级授权。
+`multi_chapter_write` Phase 1 暂不新增独立 Graph，而是由 `SystemGraph` 委托 `AgentOrchestratorGraph` 逐章执行 `retrieve_context → build_evidence_pack → write_chapter → review_and_coordinate → patch_safety → build_file_action`。其中 `build_evidence_pack` 是确定性证据包装器；`review_and_coordinate` 并行调用 Continuity / PlanningAlignment / Style 三个专职 reviewer，再由规则优先的 Coordinator 决定通过、warning、阻断或最多一次定向返工；`patch_safety` 是规则化写入安全闸。未明确章节数时默认 2 章，显式要求时最多 3 章；章节摘要写入 `draft_chunk` 正文文件 frontmatter 的 `summary` 字段。后续 Phase 3 会统一为 `WritingGraph`。后端仍只返回 `AgentFileAction`，插件端可用现有“本会话始终允许”复用 Write / Edit / CreateFolder 工具级授权。
 
 多 Agent 写作 v1 采用 **Coordinator + 专职 Agent**，不是自由群聊。Writer 只生成草稿；ContinuityReviewer 检查硬事实、时间线、角色状态和知情边界；PlanningAlignmentReviewer 检查章节目标、场景列表和 beat 对齐；StyleReviewer 检查 AI 腔、节奏和视角；Coordinator 汇总结构化报告并生成返工 brief 或聚合 warning。所有中间产物进入 trace 的 `multi_agent.version=writing-v1` 与 `chapter_runs`，普通 `/agent/chat` 响应 schema 不变。
 
@@ -3062,7 +3064,7 @@ PlanReconcileGraph
 规划偏离 warning / proposal
 ```
 
-当前状态：已完成最小闭环，并已迁移到 LangGraph `PlanningWorkflowGraph`。后端 LLM 驱动的 `/planning/expand` 与 `/planning/reconcile` 复用 Hybrid RAG 检索当前规划上下文，返回待授权 `AgentFileAction` 和 `ProposalSuggestion`，不直接写 vault。`/planning/expand` 当前覆盖 `chapter_to_scene_list` 与 `scene_list_to_beats`；`/planning/reconcile` 当前覆盖 draft 与 chapter_goal / scene_list / scene_beat 的反向对比。Obsidian Agent Chat 现在统一调用 `/agent/chat`，由 LangGraph `AgentOrchestratorGraph` 识别 `/expand scenes`、`/expand beats`、`/reconcile` 等 slash 文本或自然语言请求，再在 Orchestrator 内循环中调用 planning expand / reconcile、continue current file、普通 Agent Chat 或多章节写作工具，并复用现有工具卡片授权流程。`/agent/route` 已迁移到 LangGraph `AgentRouterGraph`，但只作为兼容和调试接口保留。完整 Project / World / Series / Volume / Arc / Plotline 独立规划子图仍留到后续阶段。
+当前状态：已完成最小闭环，并已迁移到 LangGraph `PlanningWorkflowGraph`。后端 LLM 驱动的 `/planning/expand` 与 `/planning/reconcile` 复用 Hybrid RAG 检索当前规划上下文，返回待授权 `AgentFileAction` 和 `ProposalSuggestion`，不直接写 vault。`/planning/expand` 当前覆盖 `chapter_to_scene_list` 与 `scene_list_to_beats`；`/planning/reconcile` 当前覆盖 draft 与 chapter_goal / scene_list / scene_beat 的反向对比。Obsidian Agent Chat 现在统一调用 `/agent/chat`，由 LangGraph `SystemGraph` 规则优先识别 `/expand scenes`、`/expand beats`、`/reconcile`、`/check` 等 slash 文本或自然语言请求，再路由到 planning expand / reconcile、continue current file、普通 Agent Chat、consistency check 或多章节写作委托，并复用现有工具卡片授权流程。`/agent/route` 已迁移到 LangGraph `AgentRouterGraph`，但只作为兼容和调试接口保留。完整 Project / World / Series / Volume / Arc / Plotline 独立规划子图仍留到后续阶段。
 
 ---
 
@@ -3448,3 +3450,47 @@ Agent：
 ## 24. 最终一句话总结
 
 > 长篇规划增强版方案的核心不是让 AI 直接写完百万字，而是让系统长期管理小说蓝图、事实、人物状态和叙事意图，再让 AI 的每一步生成都被规划资产和检索证据约束、被 Workflow 管控、被 Reviewer 检查、被 patch 安全写入、被 proposal 机制隔离风险、被 trace 和 eval 持续改进。这样它才适合服务一个会写几十万到几百万字的长期网文项目。
+
+---
+
+## 25. 多 Agent 重构决策记录 / ADR
+
+> 日期：2026-05-16
+> 状态：Phase 0 / Phase 1 已启动
+> 背景：现有系统已具备 `AgentOrchestratorGraph`、规划 workflow、续写 workflow、Hybrid RAG、proposal 和 trace，但长期扩展到写作、规划、审核、RAG、KG 构建和可解释 UI 时，单一 Orchestrator 会继续膨胀。因此采用分阶段迁移，不一次性推倒重来。
+
+### 25.1 已确认原则
+
+- `/agent/chat` 最终由 `SystemGraph` 作为唯一顶层入口；Phase 1 已切换入口，现有子图继续复用。
+- 顶层路由规则优先：slash、多章节、下一章、跳章、缺少当前文件、检查等明确场景先由规则处理；LLM planner 只处理自然语言歧义和参数抽取。
+- Markdown 是唯一 canonical source；SQLite、FTS、Chroma、Graph 和 KG 都是带证据的结构化记忆或派生索引。
+- Obsidian `[[ ]]` 继续作为确定性输入，只自动进入 entity / mention / link / planning graph，不直接确认 facts / relations / events。
+- 章节 frontmatter `summary` 只作为后续写作上下文；agent 创建新章节时默认生成 summary，不追踪摘要是作者写还是 agent 写。
+- 设定、规划、摘要、KG、原文 chunk 和向量/关键词召回统一通过 Context Policy 进入 EvidencePack，不全量塞入 prompt。
+- EvidencePack 后续升级为跨子图强 schema，区分 `hard / soft / hint` evidence。
+- Reviewer 分层：写作内审只做轻量必要闸门；独立 `/check` 负责深度一致性、timeline、角色知情状态、规划兑现和 proposal 建议。
+- 正文可以合理偏离规划，但必须通过 warning / proposal / reconcile 让规划层感知变化。
+- confirmed KG 第一版采用 `entities / aliases / facts / relations / events + typed facts`，不急着拆复杂本体专表。
+- agent 写作/审核后的 KG extraction 只生成 pending proposal；用户接受后才写 confirmed KG；第一版不自动接受。
+- KG 可视化第一版以实体详情/证据面板为主，局部图谱视图后置。
+
+### 25.2 分阶段迁移路线
+
+```text
+Phase 0：文档基线
+Phase 1：SystemGraph 接管 /agent/chat，规则优先 router + risk_gate，复用现有子图
+Phase 2：ContextPolicy + 强 schema EvidencePack，检索 fan-out/fan-in
+Phase 3：统一 WritingGraph，单章续写和多章节写作共用流程
+Phase 4：Reviewer 分层与 risk_gate 联动
+Phase 5：KG v1，confirmed structured memory + proposal 驱动写入
+Phase 6：可解释 UI 与 KG 实体详情/证据面板
+```
+
+### 25.3 Phase 1 当前落地
+
+- `/agent/chat` 已进入 `SystemGraph`，响应 schema 保持 `AgentChatResponse` 兼容。
+- `SystemGraph` 执行 `intake → planner? → risk_gate → retrieve → route → 子图 → response_builder → save_trace`。
+- 明确 slash、多章节、下一章、跳章和缺少当前文件等场景由规则优先处理；低置信 planner 结果降级到普通 Agent Chat。
+- `risk_gate` 在 trace 中记录 `risk_level`、`write_mode` 和 `required_reviewers`。
+- `planning_expand`、`planning_reconcile`、`continue_current_file`、`general_agent_chat`、`rewrite`、`consistency_check` 均由 `SystemGraph` 直接路由到现有子图。
+- `multi_chapter_write` 过渡期委托现有 `AgentOrchestratorGraph`，保留多章节 writer、并行 reviewer、Coordinator、PatchSafety 和 summary 写入能力；顶层 trace 合并委托 trace 的 `agent_loop` / `multi_agent` 关键字段。

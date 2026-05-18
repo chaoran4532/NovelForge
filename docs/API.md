@@ -27,7 +27,7 @@ http://127.0.0.1:8765
 NovelForge: Open Agent Chat
 ```
 
-插件聊天主流程只调用这个接口。后端内部先进入 LangGraph `AgentOrchestratorGraph`，由 planner 判断用户文本目标，再进入受控 `plan → tool → observe` 循环。循环可调用 planning expand、planning reconcile、continue current file、普通 Agent Chat、多章节写作工具或澄清降级子流程。`/expand scenes`、`/expand beats`、`/reconcile` 这类 slash 文本也会作为普通消息发送到本接口，由后端识别。
+插件聊天主流程只调用这个接口。后端内部先进入 LangGraph `SystemGraph`，由规则优先 intake 识别明确 slash、多章节、下一章、跳章、缺少当前文件和检查类请求；歧义自然语言再进入 LLM planner 抽取 `task_plan`。随后 `risk_gate` 补充风险等级和 reviewer 要求，并由 route 分发到 planning expand、planning reconcile、continue current file、普通 Agent Chat、rewrite、consistency check 或澄清降级子流程。`multi_chapter_write` 在过渡期委托现有 `AgentOrchestratorGraph`。
 
 ### 请求
 
@@ -71,11 +71,11 @@ NovelForge: Open Agent Chat
 
 ### 多章节写作
 
-当用户要求“连续写两章 / 写两三章 / 写更多章节 / 生成后面几章”时，Orchestrator 会选择 `multi_chapter_write`，在内部循环中逐章执行 `retrieve_context → build_evidence_pack → write_chapter → review_and_coordinate → patch_safety → build_file_action`。用户未明确数量时默认 2 章；用户明确要求时最多 3 章。
+当用户要求“连续写两章 / 写两三章 / 写更多章节 / 生成后面几章”时，SystemGraph 会选择 `multi_chapter_write`，并在过渡期委托 AgentOrchestratorGraph 内部循环逐章执行 `retrieve_context → build_evidence_pack → write_chapter → review_and_coordinate → patch_safety → build_file_action`。用户未明确数量时默认 2 章；用户明确要求时最多 3 章。
 
 `review_and_coordinate` 会并行运行 Continuity / PlanningAlignment / Style 三个 reviewer，并由规则优先的 Coordinator 汇总。Continuity fail 会触发最多一次定向返工，返工后仍 fail 则不生成写入 action；Planning warning/fail 可返回 action + warning/proposal；Style fail/异常默认降级为 warning；PatchSafety fail 绝对不生成 action。
 
-当用户在第 N 章打开时要求“续写/写第 N+1 章”，Orchestrator 会按单章 `multi_chapter_write` 创建下一章文件。若用户要求跳到第 N+2 章或更远章节，或当前文件无法推断章节号，则返回澄清响应，不生成写入 action。“继续写当前章节”仍走 `continue_current_file`，只追加当前文件。
+当用户在第 N 章打开时要求“续写/写第 N+1 章”，SystemGraph 会按单章 `multi_chapter_write` 创建下一章文件。若用户要求跳到第 N+2 章或更远章节，或当前文件无法推断章节号，则返回澄清响应，不生成写入 action。“继续写当前章节”仍走 `continue_current_file`，只追加当前文件。
 
 多章节 action 仍使用现有响应字段：
 
@@ -140,13 +140,13 @@ summary: "本章摘要..."
 }
 ```
 
-Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新事实、新关系和高风险规划变更。合法 suggestions 会自动写入 `/proposals/list` 可见的待确认 proposal。若用户请求“继续写当前章节”，Orchestrator 会基于当前文件全文和检索上下文生成追加到文件末尾的 `modify_file` action；缺少当前文件时返回澄清消息，不生成写入 action。若用户请求多章节写作，Orchestrator 会返回多个待授权的 `create_file` / `modify_file` actions。多章节 reviewer 只把长期事实或规划状态变化生成 proposal，普通文风建议只进入 warnings / trace。
+Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新事实、新关系和高风险规划变更。合法 suggestions 会自动写入 `/proposals/list` 可见的待确认 proposal。若用户请求“继续写当前章节”，SystemGraph 会基于当前文件全文和检索上下文生成追加到文件末尾的 `modify_file` action；缺少当前文件时返回澄清消息，不生成写入 action。若用户请求多章节写作，SystemGraph 会返回多个待授权的 `create_file` / `modify_file` actions。多章节 reviewer 只把长期事实或规划状态变化生成 proposal，普通文风建议只进入 warnings / trace。
 
-`trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 Orchestrator request、planner、selected workflow、RAG 检索、agent loop steps、executor result、最终 response 和错误信息。多章节写作 trace 额外包含 `multi_agent: { version: "writing-v1", chapter_runs: [...] }`，记录 EvidencePack、writer、parallel reviewers、Coordinator、retry 和 PatchSafety；`/agent/chat` 主响应 schema 不变。
+`trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 SystemGraph request、planner、selected workflow、risk_gate、RAG 检索、executor trace、最终 response 和错误信息。多章节写作 trace 额外合并委托 Orchestrator 的 `agent_loop` 和 `multi_agent: { version: "writing-v1", chapter_runs: [...] }`，记录 EvidencePack、writer、parallel reviewers、Coordinator、retry 和 PatchSafety；`/agent/chat` 主响应 schema 不变。
 
 ## `POST /agent/route`
 
-兼容和调试用轻量 Request Planner。插件聊天主流程不再主动调用该接口；自然语言和 slash 文本都会直接发送到 `/agent/chat`，由 `AgentOrchestratorGraph` 内部完成路由。该接口仍保留给旧调用方、调试面板和测试使用，服务端内部由 LangGraph `AgentRouterGraph` 编排，响应 schema 保持不变。
+兼容和调试用轻量 Request Planner。插件聊天主流程不再主动调用该接口；自然语言和 slash 文本都会直接发送到 `/agent/chat`，由 `SystemGraph` 完成规则优先路由和必要的 LLM planner。该接口仍保留给旧调用方、调试面板和测试使用，服务端内部由 LangGraph `AgentRouterGraph` 编排，响应 schema 保持不变。
 
 请求体与 `/agent/chat` 相同，通常使用独立 `request_id`，例如 `原请求-route`。
 

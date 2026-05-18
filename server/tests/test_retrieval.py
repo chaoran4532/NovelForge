@@ -288,7 +288,7 @@ def test_agent_chat_trace_includes_retrieval_context_and_prompt(tmp_path, monkey
         assert "已参考检索上下文。" in payload["assistant_message"]
         assert payload["retrieval_context"]["packed_context"]
         trace = (trace_dir / "agent-rag-chat.json").read_text(encoding="utf-8")
-        assert "AgentOrchestratorGraph" in trace
+        assert "SystemGraph" in trace
         assert "retrieval_context" in trace
         assert "RAG 检索上下文" in trace
     finally:

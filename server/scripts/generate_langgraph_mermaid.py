@@ -86,7 +86,7 @@ def main() -> None:
         "",
         "## System Overview",
         "",
-        "顶层 SystemGraph 将每个子图注册为 LangGraph subgraph node。`route` 节点根据 `task_plan.primary_task` 将请求分发到对应子图。",
+        "顶层 SystemGraph 通过 wrapper node 调用各受控子图。`intake` 先做规则优先识别；歧义请求进入 `planner`；`risk_gate` 补充风险和 reviewer 要求；`route` 根据 `task_plan.primary_task` 分发到对应子图。",
         "",
     ]
 

@@ -5,7 +5,7 @@
 
 ## System Overview
 
-顶层 SystemGraph 将每个子图注册为 LangGraph subgraph node。`route` 节点根据 `task_plan.primary_task` 将请求分发到对应子图。
+顶层 SystemGraph 通过 wrapper node 调用各受控子图。`intake` 先做规则优先识别；歧义请求进入 `planner`；`risk_gate` 补充风险和 reviewer 要求；`route` 根据 `task_plan.primary_task` 分发到对应子图。
 
 ```mermaid
 ---
@@ -17,6 +17,7 @@ graph TD;
 	__start__([<p>__start__</p>]):::first
 	intake(intake)
 	planner(planner)
+	risk_gate(risk_gate)
 	retrieve(retrieve)
 	route(route)
 	response_builder(response_builder)
@@ -25,11 +26,14 @@ graph TD;
 	ContinueWritingGraph(ContinueWritingGraph)
 	PlanningWorkflowGraph(PlanningWorkflowGraph)
 	AgentChatGraph(AgentChatGraph)
+	AgentOrchestratorGraph(AgentOrchestratorGraph)
 	RewriteGraph(RewriteGraph)
 	ConsistencyCheckGraph(ConsistencyCheckGraph)
 	__end__([<p>__end__</p>]):::last
 	AgentChatGraph -.-> error_response;
 	AgentChatGraph -.-> response_builder;
+	AgentOrchestratorGraph -.-> error_response;
+	AgentOrchestratorGraph -.-> response_builder;
 	ConsistencyCheckGraph -.-> error_response;
 	ConsistencyCheckGraph -.-> response_builder;
 	ContinueWritingGraph -.-> error_response;
@@ -41,13 +45,17 @@ graph TD;
 	__start__ --> intake;
 	intake -.-> error_response;
 	intake -.-> planner;
+	intake -.-> risk_gate;
 	planner -.-> error_response;
-	planner -.-> retrieve;
+	planner -.-> risk_gate;
 	response_builder -.-> error_response;
 	response_builder -.-> save_trace;
 	retrieve -.-> error_response;
 	retrieve -.-> route;
+	risk_gate -.-> error_response;
+	risk_gate -.-> retrieve;
 	route -.-> AgentChatGraph;
+	route -.-> AgentOrchestratorGraph;
 	route -.-> ConsistencyCheckGraph;
 	route -.-> ContinueWritingGraph;
 	route -.-> PlanningWorkflowGraph;

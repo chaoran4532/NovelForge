@@ -17,7 +17,7 @@
 
 ```text
 Proposal 机制：新实体、新事实、新关系先进入待确认
-LangGraph Foundation：Agent Orchestrator 主入口、规划 workflow、Agent Route / Chat、Rewrite 已接入 StateGraph
+LangGraph Foundation：SystemGraph 主入口、规划 workflow、Agent Route / Chat、Rewrite、Consistency Check 已接入 StateGraph
 ```
 
 已完成的主链路：
@@ -32,8 +32,9 @@ LangGraph Foundation：Agent Orchestrator 主入口、规划 workflow、Agent Ro
 - `/planning/expand` 已支持章节目标拆场景列表、场景列表拆 scene beat，返回待授权 actions。
 - `/planning/reconcile` 已支持正文与规划对比，返回规划文件 action 或 `planning_deviation` suggestion。
 - `/planning/expand` 与 `/planning/reconcile` 已迁移到 LangGraph `PlanningWorkflowGraph`，对外 API 和响应 schema 保持不变。
-- `/agent/chat` 已改为唯一聊天主入口，内部先进入 LangGraph `AgentOrchestratorGraph`。
-- `AgentOrchestratorGraph` 会识别用户目的、生成简短计划，并在受控 agent loop 中调用 planning expand、planning reconcile、continue current file、普通 Agent Chat 或多章节写作工具。
+- `/agent/chat` 已改为唯一聊天主入口，内部先进入 LangGraph `SystemGraph`。
+- `SystemGraph` 作为 Phase 1 顶层入口，先用规则识别 slash、多章节、下一章、跳章和缺少当前文件等明确场景；歧义请求再调用 LLM planner；随后通过 `risk_gate`、RAG 检索和 route 分发到现有子图。
+- `multi_chapter_write` 过渡期仍委托 `AgentOrchestratorGraph`，保留逐章 EvidencePack、Writer、并行 reviewer、Coordinator 和 PatchSafety 能力。
 - `/agent/route` 保留为兼容和调试接口，内部仍由 LangGraph `AgentRouterGraph` 编排。
 - `/agent/chat` 的普通问答子流程仍复用 LangGraph `AgentChatGraph`。
 - `/rewrite` 已迁移到 LangGraph `RewriteGraph`；`/generate mode=continue` 仍走 `ContinueWritingGraph`。
@@ -41,13 +42,15 @@ LangGraph Foundation：Agent Orchestrator 主入口、规划 workflow、Agent Ro
 - `/proposals/list`、`/proposals/accept`、`/proposals/reject` 已支持 pending proposal 列表、接纳和拒绝。
 - Agent Chat 可解析并持久化 `new_entity`、`new_alias`、`new_fact`、`new_relation`、`planning_asset_update`、`planning_deviation` suggestions。
 - Agent Chat 和 `/generate continue` 已消费 Hybrid RAG。
-- Agent Chat 主流程不再由插件端分流 slash / route；`/expand scenes`、`/expand beats`、`/reconcile`、多章节写作和自然语言规划请求都会作为普通文本发送到 `/agent/chat`，由后端 Orchestrator 识别并调用对应受控工具。
+- Agent Chat 主流程不再由插件端分流 slash / route；`/expand scenes`、`/expand beats`、`/reconcile`、`/check`、多章节写作和自然语言规划请求都会作为普通文本发送到 `/agent/chat`，由后端 `SystemGraph` 规则优先识别并路由到对应子图。
 - 插件端已新增 `NovelForge Proposals` 面板，用于刷新 pending proposals、授权 accept actions、接受或拒绝。
-- Agent Chat 前端已支持用户模式 / 开发模式切换；开发模式会读取 `/trace/get`，可视化展示 Orchestrator workflow trace、request、retrieval、prompt、provider result、response 和原始 trace JSON。
+- Agent Chat 前端已支持用户模式 / 开发模式切换；开发模式会读取 `/trace/get`，可视化展示 SystemGraph workflow trace、request、retrieval、prompt、provider result、response 和原始 trace JSON。
 
-下一阶段优先做步骤 12：
+下一阶段优先做多 Agent 重构 Phase 2 / Phase 3，并衔接步骤 12：
 
 ```text
+ContextPolicy + 强 schema EvidencePack
+统一 WritingGraph
 吃书检查：Auto Linker、facts 时间线和完整 Consistency Reviewer
 ```
 
@@ -63,7 +66,7 @@ LangGraph Foundation：Agent Orchestrator 主入口、规划 workflow、Agent Ro
 - 新实体、新事实、新关系后续应进入 proposal，不应直接污染正式库。
 - Planning assets 来自 Markdown 规划文件，`planning_assets` / `planning_edges` 是可重建索引。
 - 缺少章节目标、场景或 beat 时，当前系统不阻断续写，只返回 warnings 并写入 trace。
-- 当前 `AgentOrchestratorGraph`、`ContinueWritingGraph`、`PlanningWorkflowGraph`、`AgentRouterGraph`、`AgentChatGraph` 和 `RewriteGraph` 均由 LangGraph `StateGraph` 执行。
+- 当前 `SystemGraph`、`AgentOrchestratorGraph`、`ContinueWritingGraph`、`PlanningWorkflowGraph`、`ConsistencyCheckGraph`、`AgentRouterGraph`、`AgentChatGraph` 和 `RewriteGraph` 均由 LangGraph `StateGraph` 执行。
 - 完整 Project / World / Series / Volume / Arc / Plotline 规划子图仍是后续扩展，不改变现有 API。
 
 ## 关键代码入口
@@ -82,7 +85,7 @@ LangGraph Foundation：Agent Orchestrator 主入口、规划 workflow、Agent Ro
 
 - `server/src/novel_forge_server/main.py`：FastAPI 路由和主要 API 接入点。
 - `server/src/novel_forge_server/continue_writing.py`：LangGraph 版 ContinueWritingGraph、Planning Reviewer 和 trace payload。
-- `server/src/novel_forge_server/workflows/`：公共 LangGraph runtime、AgentOrchestratorGraph、AgentRouterGraph、AgentChatGraph 和 RewriteGraph。
+- `server/src/novel_forge_server/workflows/`：公共 LangGraph runtime、SystemGraph、AgentOrchestratorGraph、AgentRouterGraph、AgentChatGraph、ConsistencyCheckGraph 和 RewriteGraph。
 - `server/src/novel_forge_server/planning_workflow.py`：LangGraph 版 PlanningWorkflowGraph、规划 prompt、action/proposal 解析。
 - `server/scripts/generate_langgraph_mermaid.py`：用 LangGraph 自带 `draw_mermaid()` 刷新 `docs/langgraph-workflows.md`。
 - `server/src/novel_forge_server/agent.py`：Agent Chat 请求处理与 JSON action 解析。
@@ -108,10 +111,10 @@ LangGraph Foundation：Agent Orchestrator 主入口、规划 workflow、Agent Ro
 - Agent Chat 的文件哈希仍保留在请求协议和 action 写入校验中，但不会注入给模型看的 Agent prompt。
 - ContinueWritingGraph 已迁移到 LangGraph `StateGraph`，并提取 `chapter_intent`、`context_package`、`rule_stack` 和 `planning_constraints`，让章节目标、场景/beat、AI 腔规则和上下文选择直接约束 Writer / Reviewer。
 - `/generate continue` 已有 `proposal_suggestions` 入口，用于记录正文偏离规划的 `planning_deviation` 建议并持久化为 pending proposal。
-- 规划 workflow 已跑通并迁移到 LangGraph：`/planning/expand`、`/planning/reconcile` 保留兼容，Agent Chat 主流程通过 Orchestrator 内部调用规划子图。
-- 单一对话入口已跑通并迁移到 LangGraph：`/agent/chat` 进入 `AgentOrchestratorGraph`，可选择 planning expand、planning reconcile、continue current file、普通 Agent Chat 或澄清降级。
+- 规划 workflow 已跑通并迁移到 LangGraph：`/planning/expand`、`/planning/reconcile` 保留兼容，Agent Chat 主流程通过 SystemGraph 路由到规划子图。
+- 单一对话入口已跑通并迁移到 LangGraph：`/agent/chat` 进入 `SystemGraph`，可选择 planning expand、planning reconcile、continue current file、普通 Agent Chat、rewrite、consistency check、多章节写作委托或澄清降级。
 - `/agent/route` 保留兼容和调试用途，不再是插件聊天主流程的前置分流。
-- Agent Chat Orchestrator、普通 Agent Chat 子图和 Rewrite 已迁移到 LangGraph，trace 中包含统一 `runner.engine=langgraph`、graph 名称和 stages。
+- Agent Chat SystemGraph、过渡期 Orchestrator、多章节写作、普通 Agent Chat 子图、Consistency Check 和 Rewrite 已迁移到 LangGraph，trace 中包含统一 `runner.engine=langgraph`、graph 名称和 stages。
 - Proposal 最小闭环已跑通：自动入库、列表、接纳、拒绝和插件 Proposal 面板。
 
 ## 当前限制
@@ -130,11 +133,11 @@ LangGraph Foundation：Agent Orchestrator 主入口、规划 workflow、Agent Ro
 
 ## 下一步开发默认方向
 
-优先围绕步骤 12 实现吃书检查增强：
+优先围绕多 Agent 重构 Phase 2 / Phase 3 与步骤 12 实现：
 
-- 增加事实抽取和事实时间线。
-- 增强 Auto Linker 和实体消歧。
-- 在完整 Consistency Reviewer 中把冲突事实转入 proposal。
+- Phase 2：ContextPolicy + 强 schema EvidencePack，先复用现有 HybridRetriever，再拆分并行 retriever。
+- Phase 3：统一 `WritingGraph`，把当前章节续写和多章节写作合并到同一写作图。
+- 增加事实抽取、事实时间线、Auto Linker，并在完整 Consistency Reviewer 中把冲突事实转入 proposal。
 
 ## 常用验证命令
 
