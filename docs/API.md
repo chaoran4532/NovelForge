@@ -142,7 +142,7 @@ summary: "本章摘要..."
 
 Agent Chat 可返回 `proposal_suggestions`，用于新实体、新别名、新事实、新关系和高风险规划变更。合法 suggestions 会自动写入 `/proposals/list` 可见的待确认 proposal。若用户请求“继续写当前章节”，SystemGraph 会基于当前文件全文和检索上下文生成追加到文件末尾的 `modify_file` action；缺少当前文件时返回澄清消息，不生成写入 action。若用户请求多章节写作，SystemGraph 会返回多个待授权的 `create_file` / `modify_file` actions。多章节 reviewer 只把长期事实或规划状态变化生成 proposal，普通文风建议只进入 warnings / trace。
 
-`trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 SystemGraph request、planner、selected workflow、risk_gate、RAG 检索、executor trace、最终 response 和错误信息。多章节写作 trace 额外合并委托 Orchestrator 的 `agent_loop` 和 `multi_agent: { version: "writing-v1", chapter_runs: [...] }`，记录 EvidencePack、writer、parallel reviewers、Coordinator、retry 和 PatchSafety；`/agent/chat` 主响应 schema 不变。
+`trace_id` 指向本次 Agent Chat 在服务端保存的完整 JSON trace。Obsidian 插件的开发模式会在收到响应后调用 `POST /trace/get`，用它可视化展示 SystemGraph request、planner、selected workflow、risk_gate、ContextPolicy、EvidencePack、RAG 检索、executor trace、最终 response 和错误信息。多章节写作 trace 额外合并委托 Orchestrator 的 `agent_loop` 和 `multi_agent: { version: "writing-v1", chapter_runs: [...] }`，记录 EvidencePack、writer、parallel reviewers、Coordinator、retry 和 PatchSafety；`/agent/chat` 主响应 schema 不变。
 
 ## `POST /agent/route`
 
@@ -498,7 +498,7 @@ curl -s http://127.0.0.1:8765/search_vector \
 }
 ```
 
-如果 embedding key 未配置或向量检索失败，接口会返回 `partial_success` 风格 warning，但仍保留 Planning Asset + FTS + graph 召回结果。`/agent/chat` 会在每轮调用模型前自动运行同等检索，并把 `packed_context` 注入 prompt；响应中的 `retrieval_context` 供 Obsidian RAG debug 面板展示。
+如果 embedding key 未配置或向量检索失败，接口会返回 `partial_success` 风格 warning，但仍保留 Planning Asset + FTS + graph 召回结果。`/retrieve/context` 的响应 schema 保持兼容。`/agent/chat`、续写、规划和一致性检查内部会先通过 ContextPolicy 复用 HybridRetriever，再把 `retrieval_context`、章节 frontmatter `summary`、现有图谱信号和当前正文打包成强 schema EvidencePack；prompt 消费 EvidencePack 的分区文本，trace 保存完整 EvidencePack 和 `budget_report`，主响应仍只返回兼容的 `retrieval_context`。
 
 ## `POST /retrieve/planning-context`
 

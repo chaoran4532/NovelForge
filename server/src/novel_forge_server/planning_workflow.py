@@ -20,6 +20,8 @@ from .schemas import (
     TokenUsage,
 )
 from .trace_store import TraceStore
+from .workflows.context_policy import ContextPolicyResult, run_context_policy
+from .workflows.evidence_pack import EvidencePack
 from .workflows.runtime import error_payload, route_on_error, workflow_trace_base
 from .workflows.typing import WorkflowRuntime
 
@@ -78,6 +80,8 @@ class PlanningWorkflowState(TypedDict, total=False):
     current_file_hash: str
     retrieval_request: RetrieveContextRequest
     retrieval_context: RetrieveContextResponse
+    context_policy_result: ContextPolicyResult
+    evidence_pack: EvidencePack
     prompt: list[dict[str, str]]
     provider_result: ProviderResult
     planning_review: dict[str, Any]
@@ -247,25 +251,53 @@ async def planning_retrieve_expand_node(state: PlanningWorkflowState) -> dict[st
     try:
         request = state["request"]
         retrieval_request = build_expand_retrieval_request(request)
-        retrieval_context = await state["runtime"].retriever.retrieve(retrieval_request)
+        context_result = await run_context_policy(
+            request=request,
+            retriever=state["runtime"].retriever,
+            task_type="planning_expand",
+            query=retrieval_request.query,
+            request_id_suffix="retrieval",
+            max_context_chars=retrieval_request.max_context_chars,
+            limit=retrieval_request.limit,
+        )
+        retrieval_context = context_result.retrieval_context
     except Exception as exc:
         return {"error": exc}
-    return {"retrieval_request": retrieval_request, "retrieval_context": retrieval_context}
+    return {
+        "retrieval_request": context_result.retrieval_request,
+        "retrieval_context": retrieval_context,
+        "context_policy_result": context_result,
+        "evidence_pack": context_result.evidence_pack,
+    }
 
 
 async def planning_retrieve_reconcile_node(state: PlanningWorkflowState) -> dict[str, Any]:
     try:
         request = state["request"]
         retrieval_request = build_reconcile_retrieval_request(request)
-        retrieval_context = await state["runtime"].retriever.retrieve(retrieval_request)
+        context_result = await run_context_policy(
+            request=request,
+            retriever=state["runtime"].retriever,
+            task_type="planning_reconcile",
+            query=retrieval_request.query,
+            request_id_suffix="retrieval",
+            max_context_chars=retrieval_request.max_context_chars,
+            limit=retrieval_request.limit,
+        )
+        retrieval_context = context_result.retrieval_context
     except Exception as exc:
         return {"error": exc}
-    return {"retrieval_request": retrieval_request, "retrieval_context": retrieval_context}
+    return {
+        "retrieval_request": context_result.retrieval_request,
+        "retrieval_context": retrieval_context,
+        "context_policy_result": context_result,
+        "evidence_pack": context_result.evidence_pack,
+    }
 
 
 def planning_prompt_expand_c2s_node(state: PlanningWorkflowState) -> dict[str, Any]:
     try:
-        prompt = build_expand_prompt(state["request"], state["retrieval_context"])
+        prompt = build_expand_prompt(state["request"], state["retrieval_context"], state.get("evidence_pack"))
         if state.get("revision_count", 0) > 0:
             review = state.get("planning_review", {})
             if review.get("status") == "fail":
@@ -277,7 +309,7 @@ def planning_prompt_expand_c2s_node(state: PlanningWorkflowState) -> dict[str, A
 
 def planning_prompt_expand_s2b_node(state: PlanningWorkflowState) -> dict[str, Any]:
     try:
-        prompt = build_expand_prompt(state["request"], state["retrieval_context"])
+        prompt = build_expand_prompt(state["request"], state["retrieval_context"], state.get("evidence_pack"))
         if state.get("revision_count", 0) > 0:
             review = state.get("planning_review", {})
             if review.get("status") == "fail":
@@ -289,7 +321,7 @@ def planning_prompt_expand_s2b_node(state: PlanningWorkflowState) -> dict[str, A
 
 def planning_prompt_reconcile_node(state: PlanningWorkflowState) -> dict[str, Any]:
     try:
-        prompt = build_reconcile_prompt(state["request"], state["retrieval_context"])
+        prompt = build_reconcile_prompt(state["request"], state["retrieval_context"], state.get("evidence_pack"))
         if state.get("revision_count", 0) > 0:
             review = state.get("planning_review", {})
             if review.get("status") == "fail":
@@ -407,6 +439,8 @@ def build_planning_trace_payload(state: PlanningWorkflowState) -> dict[str, Any]
     runtime = state["runtime"]
     retrieval_request = state.get("retrieval_request")
     retrieval_context = state.get("retrieval_context")
+    context_policy_result = state.get("context_policy_result")
+    evidence_pack = state.get("evidence_pack")
     return {
         **workflow_trace_base(
             graph="PlanningWorkflowGraph",
@@ -425,6 +459,8 @@ def build_planning_trace_payload(state: PlanningWorkflowState) -> dict[str, Any]
         ),
         "retrieval_request": retrieval_request.model_dump() if retrieval_request else None,
         "retrieval_context": retrieval_context.model_dump() if retrieval_context else None,
+        "context_policy": context_policy_result.to_trace() if context_policy_result else None,
+        "evidence_pack": evidence_pack.to_trace() if evidence_pack else None,
         "prompt": state.get("prompt", []),
     }
 
@@ -487,6 +523,7 @@ def build_reconcile_retrieval_request(request: PlanningReconcileRequest) -> Retr
 def build_expand_prompt(
     request: PlanningExpandRequest,
     retrieval_context: RetrieveContextResponse,
+    evidence_pack: EvidencePack | None = None,
 ) -> list[dict[str, str]]:
     default_target = default_expand_target_path(request)
     if request.mode == "chapter_to_scene_list":
@@ -509,13 +546,14 @@ def build_expand_prompt(
 路径规则：
 {target_rule}
 
-RAG / planning context：
-{retrieval_context.packed_context or "(未检索到)"}
+RAG / planning context / EvidencePack：
+{evidence_pack.to_prompt_text() if evidence_pack else retrieval_context.packed_context or "(未检索到)"}
 
 输出要求：
 - 只返回 JSON。
 - assistant_message 简短说明将生成哪些规划文件。
 - action target_path 必须是相对 vault 路径。
+- 需要引用依据时使用 EvidencePack ref_id；hard 是事实依据，soft 谨慎参考，hint 只作线索。
 - 不要编造已经写入成功；只返回待授权 actions。"""
     return [
         {"role": "system", "content": PLANNING_SYSTEM_PROMPT},
@@ -526,6 +564,7 @@ RAG / planning context：
 def build_reconcile_prompt(
     request: PlanningReconcileRequest,
     retrieval_context: RetrieveContextResponse,
+    evidence_pack: EvidencePack | None = None,
 ) -> list[dict[str, str]]:
     content = f"""任务：对比当前正文与上游规划资产，生成规划 reconcile 结果。
 
@@ -544,12 +583,13 @@ def build_reconcile_prompt(
 作者补充要求：
 {request.user_prompt or "(无)"}
 
-RAG / planning context：
-{retrieval_context.packed_context or "(未检索到)"}
+RAG / planning context / EvidencePack：
+{evidence_pack.to_prompt_text() if evidence_pack else retrieval_context.packed_context or "(未检索到)"}
 
 输出策略：
 - 如果正文只是补充了可以安全纳入章节目标、场景列表或 beat 的内容，返回 modify_file action。
 - modify_file.old_text 必须逐字来自检索上下文或当前请求提供的规划文件内容。
+- proposal_suggestions 和偏离判断必须尽量引用 EvidencePack ref_id。
 - 如果偏离较大、缺少唯一 old_text、或需要作者判断，返回 planning_deviation proposal_suggestions，不返回不可靠 modify_file。
 - 不要直接修改正文文件。"""
     return [

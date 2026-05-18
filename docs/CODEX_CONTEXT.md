@@ -94,6 +94,8 @@ ContextPolicy + 强 schema EvidencePack
 - `server/src/novel_forge_server/trace_store.py`：JSON trace 读写。
 - `server/src/novel_forge_server/vector_index.py`：ChromaDB / 向量索引封装。
 - `server/src/novel_forge_server/retrieval.py`：Hybrid RAG、rerank 和 context packing。
+- `server/src/novel_forge_server/workflows/context_policy.py`：统一 ContextPolicy，复用 HybridRetriever 并聚合章节摘要、KG signals 和 EvidencePack。
+- `server/src/novel_forge_server/workflows/evidence_pack.py`：强 schema EvidencePack、EvidenceItem、预算裁剪和 prompt/trace 格式。
 - `server/src/novel_forge_server/index_store.py`：SQLite 派生索引、FTS5、proposal 和 planning/entity/chunk 表维护。
 - `server/src/novel_forge_server/proposals.py`：Proposal 持久化、列表、接纳 / 拒绝和默认 accept actions。
 - `server/src/novel_forge_server/markdown_index.py`：Markdown frontmatter、chunk、wikilink 和 planning asset metadata 解析。
@@ -102,7 +104,7 @@ ContextPolicy + 强 schema EvidencePack
 
 - Obsidian 插件和 FastAPI 本地服务已跑通。
 - 项目初始化骨架和 Markdown 规划模板已跑通。
-- SQLite 基础索引已跑通：files、chunks、entities、mentions、planning_assets、planning_edges、chunks_fts、proposals。
+- SQLite 基础索引已跑通：files、chunks、entities、mentions、planning_assets、planning_edges、chapter_summaries、chunks_fts、proposals。
 - FTS5 关键词检索已跑通：`/search_fts`。
 - ChromaDB 向量检索已跑通：`/search_vector`。
 - Hybrid RAG 已跑通：`/retrieve/context`，并接入 Agent Chat 和 ContinueWritingGraph。
@@ -114,8 +116,11 @@ ContextPolicy + 强 schema EvidencePack
 - 规划 workflow 已跑通并迁移到 LangGraph：`/planning/expand`、`/planning/reconcile` 保留兼容，Agent Chat 主流程通过 SystemGraph 路由到规划子图。
 - 单一对话入口已跑通并迁移到 LangGraph：`/agent/chat` 进入 `SystemGraph`，可选择 planning expand、planning reconcile、continue current file、普通 Agent Chat、rewrite、consistency check、多章节写作委托或澄清降级。
 - `/agent/route` 保留兼容和调试用途，不再是插件聊天主流程的前置分流。
+- Phase 2 第一版已落地：SystemGraph、普通 Agent Chat、ContinueWritingGraph、PlanningWorkflowGraph、ConsistencyCheckGraph 和多章节写作都通过 ContextPolicy 获取上下文；prompt 消费强 schema EvidencePack，主响应仍保留兼容 `retrieval_context`。
+- 章节 frontmatter `summary` 已进入独立派生索引 `chapter_summaries`，作为 soft evidence 参与 EvidencePack；现有 entity / mention / wikilink / planning_edges 作为 KG signals 进入 hint evidence。
 - Agent Chat SystemGraph、过渡期 Orchestrator、多章节写作、普通 Agent Chat 子图、Consistency Check 和 Rewrite 已迁移到 LangGraph，trace 中包含统一 `runner.engine=langgraph`、graph 名称和 stages。
 - Proposal 最小闭环已跑通：自动入库、列表、接纳、拒绝和插件 Proposal 面板。
+- `Obsidian_test` 已扩展为较完整的《长夜》测试小说样例，包含项目主页、世界观、人物、势力、地点、情节线、1-4 章规划与正文摘要；同步后一个文件可能产生多个 chunks，相关回归测试不再假设一文件一 chunk。
 
 ## 当前限制
 
@@ -135,9 +140,9 @@ ContextPolicy + 强 schema EvidencePack
 
 优先围绕多 Agent 重构 Phase 2 / Phase 3 与步骤 12 实现：
 
-- Phase 2：ContextPolicy + 强 schema EvidencePack，先复用现有 HybridRetriever，再拆分并行 retriever。
 - Phase 3：统一 `WritingGraph`，把当前章节续写和多章节写作合并到同一写作图。
 - 增加事实抽取、事实时间线、Auto Linker，并在完整 Consistency Reviewer 中把冲突事实转入 proposal。
+- 拆分真实并行 retriever fan-out，并在开发模式 trace 中展示各路召回和 EvidencePack budget。
 
 ## 常用验证命令
 

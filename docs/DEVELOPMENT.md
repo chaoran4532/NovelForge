@@ -360,7 +360,7 @@ cd server && uv run python scripts/generate_langgraph_mermaid.py
 - SQLite 基础索引已支持 `files/chunks/entities/mentions/planning_assets/planning_edges/chunks_fts/proposals`，ChromaDB 已支持 chunk 向量索引；除 proposal workflow 状态外，其余仍是派生索引。
 - Agent Chat 写入工具不以 `base_content_hash` 作为主要安全机制。
 - `/generate` 和 `/rewrite` 仍使用单 patch 与 hash 校验；其中 `/generate mode=continue` 走 ContinueWritingGraph，`/rewrite` 走 RewriteGraph。
-- FTS5、ChromaDB 和 Hybrid RAG 已可调试检索；SystemGraph、AgentOrchestrator、ContinueWriting、PlanningWorkflow、ConsistencyCheck、AgentRouter、AgentChat 和 Rewrite 已由 LangGraph `StateGraph` 执行。`/agent/chat` 进入 SystemGraph；`multi_chapter_write` 过渡期委托 AgentOrchestrator，并已升级为 EvidencePack + Writer + 并行 reviewer + Coordinator + PatchSafety 的 multi-agent writing v1；planning workflow 和 Agent Chat 已能持久化 proposal suggestions；完整 ContextPolicy / WritingGraph、Project / World / Series / Volume / Arc / Plotline 独立规划子图、facts 时间线和完整 Consistency Reviewer 尚未实现。
+- FTS5、ChromaDB 和 Hybrid RAG 已可调试检索；SystemGraph、AgentOrchestrator、ContinueWriting、PlanningWorkflow、ConsistencyCheck、AgentRouter、AgentChat 和 Rewrite 已由 LangGraph `StateGraph` 执行。`/agent/chat` 进入 SystemGraph；ContextPolicy + 强 schema EvidencePack 已接入普通聊天、续写、规划、一致性检查和多章节写作，主响应保持 `retrieval_context` 兼容，完整 EvidencePack 进入 trace；`multi_chapter_write` 过渡期委托 AgentOrchestrator，并保留 Writer + 并行 reviewer + Coordinator + PatchSafety 的 multi-agent writing v1；planning workflow 和 Agent Chat 已能持久化 proposal suggestions；完整 WritingGraph、Project / World / Series / Volume / Arc / Plotline 独立规划子图、facts 时间线和完整 Consistency Reviewer 尚未实现。
 
 ## 故障排查
 

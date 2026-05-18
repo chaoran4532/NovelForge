@@ -11,6 +11,7 @@ from .schemas import (
     ProposalSuggestion,
     RetrieveContextResponse,
 )
+from .workflows.evidence_pack import EvidencePack
 
 
 AGENT_SYSTEM_PROMPT = """你是 NovelForge 的本地写作 Agent，运行在 Obsidian 插件中。
@@ -96,6 +97,7 @@ LOW_ROUTE_CONFIDENCE = 0.55
 def build_agent_messages(
     request: AgentChatRequest,
     retrieval_context: RetrieveContextResponse | None = None,
+    evidence_pack: EvidencePack | None = None,
 ) -> list[dict[str, str]]:
     visible_files = "\n".join(f"- {path}" for path in request.vault_files[:200]) or "(未提供)"
     chat_history = "\n".join(
@@ -103,7 +105,9 @@ def build_agent_messages(
     )
     context_files = _format_context_files(request)
     known_context_files = "\n".join(f"- {item.path}" for item in request.known_context_files) or "(无)"
-    rag_context = retrieval_context.packed_context if retrieval_context and retrieval_context.packed_context else "(未检索到)"
+    rag_context = evidence_pack.to_prompt_text() if evidence_pack else (
+        retrieval_context.packed_context if retrieval_context and retrieval_context.packed_context else "(未检索到)"
+    )
     content = f"""当前 Obsidian vault 文件列表：
 {visible_files}
 
@@ -121,13 +125,13 @@ def build_agent_messages(
 光标附近正文：
 {request.nearby_text or "(未提供)"}
 
-RAG 检索上下文：
+RAG 检索上下文 / EvidencePack：
 {rag_context}
 
 最近对话：
 {chat_history or "(无)"}
 
-请根据最后一条 user 消息回复，并在需要改文件时返回 actions。"""
+请根据最后一条 user 消息回复，并在需要改文件时返回 actions。涉及事实、冲突或 proposal 时优先引用 EvidencePack 的 ref_id。"""
     return [
         {"role": "system", "content": AGENT_SYSTEM_PROMPT},
         {"role": "user", "content": content},

@@ -85,6 +85,17 @@ class IndexedPlanningAsset:
 
 
 @dataclass
+class IndexedChapterSummary:
+    title: str
+    project_name: str | None
+    volume_no: int | None
+    chapter_no: int | None
+    summary: str
+    content_hash: str
+    metadata_json: str
+
+
+@dataclass
 class IndexedMarkdown:
     path: str
     frontmatter: dict[str, Any]
@@ -92,6 +103,7 @@ class IndexedMarkdown:
     entities: list[IndexedEntity] = field(default_factory=list)
     mentions: list[IndexedMention] = field(default_factory=list)
     planning_asset: IndexedPlanningAsset | None = None
+    chapter_summary: IndexedChapterSummary | None = None
 
 
 def sha256_text(text: str) -> str:
@@ -130,7 +142,9 @@ def parse_markdown(path: str, content: str, content_hash: str | None = None) -> 
                 )
             )
 
-    planning_asset = build_planning_asset(path, body, frontmatter, content_hash or sha256_text(content))
+    resolved_hash = content_hash or sha256_text(content)
+    planning_asset = build_planning_asset(path, body, frontmatter, resolved_hash)
+    chapter_summary = build_chapter_summary(path, body, frontmatter, resolved_hash)
     return IndexedMarkdown(
         path=path,
         frontmatter=frontmatter,
@@ -138,6 +152,7 @@ def parse_markdown(path: str, content: str, content_hash: str | None = None) -> 
         entities=list(entities.values()),
         mentions=mentions,
         planning_asset=planning_asset,
+        chapter_summary=chapter_summary,
     )
 
 
@@ -317,6 +332,29 @@ def planning_asset_summary(body: str, frontmatter: dict[str, Any]) -> str:
         if text:
             return text
     return summarize_body(body)
+
+
+def build_chapter_summary(
+    path: str, body: str, frontmatter: dict[str, Any], content_hash: str
+) -> IndexedChapterSummary | None:
+    summary = str(frontmatter.get("summary") or "").strip()
+    if not summary:
+        return None
+    nf_type = str(frontmatter.get("nf_type", "")).strip()
+    if nf_type in PLANNING_ASSET_TYPES and nf_type != "draft_chunk":
+        return None
+    title = first_heading(body) or basename_without_extension(path)
+    inferred_numbers = infer_numbers_from_path_and_title(path, title)
+    metadata_json = json.dumps(frontmatter, ensure_ascii=False, sort_keys=True)
+    return IndexedChapterSummary(
+        title=title,
+        project_name=str(frontmatter.get("project")) if frontmatter.get("project") is not None else None,
+        volume_no=number_from_metadata(frontmatter, "volume_no", "volume") or inferred_numbers.get("volume_no"),
+        chapter_no=number_from_metadata(frontmatter, "chapter_no", "chapter") or inferred_numbers.get("chapter_no"),
+        summary=summary,
+        content_hash=content_hash,
+        metadata_json=metadata_json,
+    )
 
 
 def source_type_for(frontmatter: dict[str, Any]) -> str:

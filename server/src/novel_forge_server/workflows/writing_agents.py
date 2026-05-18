@@ -319,6 +319,7 @@ EvidencePack：
 - 延续当前作品语气、人物状态、信息递进和章节节奏。
 - 优先服从 EvidencePack 中的 chapter_goal、scene_list、scene_beat、卷纲、世界观和人物弧光。
 - 不要引入与 EvidencePack 冲突的硬事实、时间线或角色知情状态。
+- 涉及事实依据、冲突或 proposal 时引用 EvidencePack ref_id；hard 可作为事实依据，soft 谨慎参考，hint 只作线索。
 - 如果缺少目标章节规划，也要合理续写，但在 warnings 中说明规划缺口。
 - 避免 AI 腔：少用抽象总结和报告式判断，少用“似乎/仿佛/某种意义上”等模糊套话。
 - 不要声称已写入文件；这里只生成正文内容。"""
@@ -377,6 +378,7 @@ AI 腔确定性检测：
 - ContinuityReviewerAgent：硬事实冲突、时间线错误、角色状态/知情越界必须 fail。
 - PlanningAlignmentAgent：严重偏离章节目标或 scene beat 可 fail；合理创作偏离应 warning 并给 planning_deviation proposal。
 - StyleReviewerAgent：AI 腔、节奏拖、视角漂移通常 warning，除非严重到不可用。
+- findings 和 proposal_suggestions 必须尽量引用 EvidencePack ref_id；不要把 hint 单独当作 confirmed 冲突依据。
 - 普通文风建议不要生成 proposal；proposal 只用于长期事实或规划状态变更。"""
     return [
         {"role": "system", "content": spec.system_prompt},

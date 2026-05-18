@@ -20,6 +20,8 @@ from .schemas import (
     TokenUsage,
 )
 from .trace_store import TraceStore
+from .workflows.context_policy import ContextPolicyResult, run_context_policy
+from .workflows.evidence_pack import EvidencePack
 from .workflows.runtime import route_on_error
 
 
@@ -36,6 +38,8 @@ class ContinueWritingState(TypedDict, total=False):
     request_plan: dict[str, Any]
     retrieval_request: RetrieveContextRequest
     retrieval_context: RetrieveContextResponse
+    context_policy_result: ContextPolicyResult
+    evidence_pack: EvidencePack
     linked_entities: list[dict[str, Any]]
     chapter_intent: dict[str, Any]
     context_package: dict[str, Any]
@@ -180,15 +184,29 @@ def request_planner_node(state: ContinueWritingState) -> dict[str, Any]:
 async def retrieve_context_node(state: ContinueWritingState) -> dict[str, Any]:
     retrieval_request = build_retrieval_request(state["request"], state["request_plan"])
     try:
-        retrieval_context = await state["retriever"].retrieve(retrieval_request)
+        context_result = await run_context_policy(
+            request=state["request"],
+            retriever=state["retriever"],
+            task_type="continue_current_file",
+            query=retrieval_request.query,
+            target_scope={
+                "current_file": state["request"].current_file,
+            },
+            request_id_suffix="retrieval",
+            max_context_chars=retrieval_request.max_context_chars,
+            limit=retrieval_request.limit,
+        )
+        retrieval_context = context_result.retrieval_context
     except Exception as exc:
         return {
             "retrieval_request": retrieval_request,
             "error": exc,
         }
     return {
-        "retrieval_request": retrieval_request,
+        "retrieval_request": context_result.retrieval_request,
         "retrieval_context": retrieval_context,
+        "context_policy_result": context_result,
+        "evidence_pack": context_result.evidence_pack,
     }
 
 
@@ -237,6 +255,7 @@ def rule_stack_builder_node(state: ContinueWritingState) -> dict[str, Any]:
         writer_prompt = build_continue_prompt(
             state["request"],
             state["retrieval_context"],
+            state.get("evidence_pack"),
             state["request_plan"],
             state["planning_constraints"],
             state["chapter_intent"],
@@ -307,6 +326,7 @@ def patch_builder_node(state: ContinueWritingState) -> dict[str, Any]:
         reviewer_prompt = build_enhanced_reviewer_prompt(
             state["request"],
             state["retrieval_context"],
+            state.get("evidence_pack"),
             state["planning_constraints"],
             state["chapter_intent"],
             state["context_package"],
@@ -564,6 +584,8 @@ def route_after_response_builder(state: ContinueWritingState) -> str:
 def build_trace_payload(state: ContinueWritingState) -> dict[str, Any]:
     retrieval_request = state.get("retrieval_request")
     retrieval_context = state.get("retrieval_context")
+    context_policy_result = state.get("context_policy_result")
+    evidence_pack = state.get("evidence_pack")
     return {
         "request": state["request"].model_dump(),
         "runner": {
@@ -590,6 +612,8 @@ def build_trace_payload(state: ContinueWritingState) -> dict[str, Any]:
             "request": retrieval_request.model_dump() if retrieval_request else None,
             "response": retrieval_context.model_dump() if retrieval_context else None,
         },
+        "context_policy": context_policy_result.to_trace() if context_policy_result else None,
+        "evidence_pack": evidence_pack.to_trace() if evidence_pack else None,
         "chapter_runtime": {
             "chapter_intent": state.get("chapter_intent"),
             "context_package": state.get("context_package"),
@@ -906,6 +930,7 @@ def deterministic_review(
 def build_enhanced_reviewer_prompt(
     request: GenerationRequest,
     retrieval_context: RetrieveContextResponse,
+    evidence_pack: EvidencePack | None,
     planning_constraints: list[dict[str, Any]],
     chapter_intent: dict[str, Any],
     context_package: dict[str, Any],
@@ -937,8 +962,8 @@ Chapter runtime contract:
 Linked entities:
 {entity_list}
 
-RAG / planning context:
-{retrieval_context.packed_context or "(not retrieved)"}
+RAG / planning context / EvidencePack:
+{evidence_pack.to_prompt_text() if evidence_pack else retrieval_context.packed_context or "(not retrieved)"}
 
 Top hits:
 {json.dumps([hit.model_dump() for hit in retrieval_context.hits[:8]], ensure_ascii=False)}
@@ -957,6 +982,7 @@ Three checks:
 2. Grounding: can the continuation be grounded in the retrieved context. Only flag as issue when clearly fabricating confirmed facts.
     3. Consistency: contradictions with existing lore, character relationships, timeline. List in consistency_issues.
     4. AI-tell / web-novel naturalness: review deterministic AI-tell findings and flag only concrete prose-quality residue, not personal taste.
+5. Evidence refs: use EvidencePack ref_id values when citing conflicts, grounding issues, or proposal_suggestions. Treat hard as factual evidence, soft as cautious memory, and hint only as a retrieval lead.
 
 Judgment:
 - pass: all three checks pass, auto-apply.

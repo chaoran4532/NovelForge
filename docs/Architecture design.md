@@ -3494,3 +3494,13 @@ Phase 6：可解释 UI 与 KG 实体详情/证据面板
 - `risk_gate` 在 trace 中记录 `risk_level`、`write_mode` 和 `required_reviewers`。
 - `planning_expand`、`planning_reconcile`、`continue_current_file`、`general_agent_chat`、`rewrite`、`consistency_check` 均由 `SystemGraph` 直接路由到现有子图。
 - `multi_chapter_write` 过渡期委托现有 `AgentOrchestratorGraph`，保留多章节 writer、并行 reviewer、Coordinator、PatchSafety 和 summary 写入能力；顶层 trace 合并委托 trace 的 `agent_loop` / `multi_agent` 关键字段。
+
+### 25.4 Phase 2 当前落地
+
+- 已新增统一 `ContextPolicy`，`/agent/chat`、普通 Agent Chat、续写、规划 expand/reconcile、一致性检查和多章节写作都通过它取得上下文。
+- ContextPolicy 第一版仍复用 `HybridRetriever`，但接口已按 planning、summary、KG signals、keyword/vector fan-out/fan-in 的方向建模；后续可以拆并行 retriever 而不改 workflow 调用方。
+- EvidencePack 已升级为强 schema，包含 `task_type`、`target_scope`、`sections`、扁平 `items`、`gaps` 和 `budget_report`。
+- Evidence item 明确区分 `hard / soft / hint`：Markdown 原文、当前文件/选区和规划资产是 hard；章节 frontmatter summary 是 soft；现有 entity / mention / wikilink / planning_edges 图谱信号是 hint。
+- Prompt 迁移为消费 EvidencePack 分区文本，同时保留 `retrieval_context` / `packed_context` 响应兼容；完整 EvidencePack 只进入 trace，不扩展主响应 schema。
+- 新增 `chapter_summaries` 派生索引表，普通章节 frontmatter `summary` 不伪装成正文 chunk，也不塞入 `planning_assets`；旧库通过 schema v5 懒创建，新摘要在下一次 sync/apply 后进入索引。
+- KG 在 Phase 2 只作为确定性图谱信号进入 EvidencePack，不新增 confirmed facts / relations / events，也不改变 proposal accept 流程。

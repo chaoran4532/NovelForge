@@ -69,7 +69,7 @@ def test_obsidian_test_samples_support_vector_search(tmp_path, monkeypatch):
             json={"request_id": "obsidian-test-vector-sync", "vault_id": "Obsidian_test", "files": files},
         )
         assert sync_response.status_code == 200
-        assert sync_response.json()["vector_chunks_indexed"] == len(files)
+        assert sync_response.json()["vector_chunks_indexed"] >= len(files)
 
         response = client.post(
             "/search_vector",

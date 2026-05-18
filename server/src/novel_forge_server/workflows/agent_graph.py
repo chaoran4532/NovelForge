@@ -40,7 +40,9 @@ from .agent_tools import (
     infer_requested_chapter_no,
     observation_payload,
 )
+from .context_policy import ContextPolicyResult, run_context_policy
 from .evidence_pack import build_evidence_pack
+from .evidence_pack import EvidencePack
 from .runtime import error_payload, load_json_object, provider_result_payload, route_on_error, workflow_trace_base
 from .typing import WorkflowRuntime
 from .writing_agents import (
@@ -128,6 +130,8 @@ class AgentChatState(TypedDict, total=False):
     route: Literal["agent_chat"]
     retrieval_request: RetrieveContextRequest
     retrieval_context: RetrieveContextResponse
+    context_policy_result: ContextPolicyResult
+    evidence_pack: EvidencePack
     prompt: list[dict[str, str]]
     provider_result: Any
     response: AgentChatResponse
@@ -142,6 +146,8 @@ class AgentOrchestratorState(TypedDict, total=False):
     plan: dict[str, Any]
     retrieval_request: RetrieveContextRequest
     retrieval_context: RetrieveContextResponse
+    context_policy_result: ContextPolicyResult
+    evidence_pack: EvidencePack
     pending_tool_call: dict[str, Any]
     tool_result: dict[str, Any]
     agent_loop_steps: list[dict[str, Any]]
@@ -153,6 +159,8 @@ class AgentOrchestratorState(TypedDict, total=False):
     chapter_plan: list[dict[str, Any]]
     current_chapter_index: int
     current_retrieval_context: RetrieveContextResponse
+    current_context_policy_result: ContextPolicyResult
+    current_evidence_pack_obj: EvidencePack
     current_evidence_pack: dict[str, Any]
     current_chapter_draft: dict[str, Any]
     current_chapter_review: dict[str, Any]
@@ -386,10 +394,24 @@ async def orchestrator_planner_node(state: AgentOrchestratorState) -> dict[str, 
 
 async def orchestrator_retrieve_context_node(state: AgentOrchestratorState) -> dict[str, Any]:
     try:
-        retrieval_context = await state["runtime"].retriever.retrieve(state["retrieval_request"])
+        context_result = await run_context_policy(
+            request=state["request"],
+            retriever=state["runtime"].retriever,
+            task_type="multi_chapter_write",
+            query=state["retrieval_request"].query,
+            request_id_suffix="orchestrator-retrieval",
+            max_context_chars=state["retrieval_request"].max_context_chars,
+            limit=state["retrieval_request"].limit,
+        )
+        retrieval_context = context_result.retrieval_context
     except Exception as exc:
         return {"error": exc}
-    return {"retrieval_context": retrieval_context}
+    return {
+        "retrieval_request": context_result.retrieval_request,
+        "retrieval_context": retrieval_context,
+        "context_policy_result": context_result,
+        "evidence_pack": context_result.evidence_pack,
+    }
 
 
 def orchestrator_agent_loop_controller_node(state: AgentOrchestratorState) -> dict[str, Any]:
@@ -555,7 +577,7 @@ async def orchestrator_tool_executor_node(state: AgentOrchestratorState) -> dict
         if tool_name == "retrieve_context":
             return await execute_agent_retrieve_context_tool(state)
         if tool_name == "build_evidence_pack":
-            return execute_build_evidence_pack_tool(state)
+            return await execute_build_evidence_pack_tool(state)
         if tool_name == "write_chapter":
             return await execute_write_chapter_tool(state)
         if tool_name == "review_and_coordinate":
@@ -620,6 +642,10 @@ def orchestrator_observe_node(state: AgentOrchestratorState) -> dict[str, Any]:
             )
         if tool_result.get("retrieval_context"):
             updates["current_retrieval_context"] = tool_result["retrieval_context"]
+        if tool_result.get("context_policy_result"):
+            updates["current_context_policy_result"] = tool_result["context_policy_result"]
+        if tool_result.get("evidence_pack_obj"):
+            updates["current_evidence_pack_obj"] = tool_result["evidence_pack_obj"]
         if tool_result.get("evidence_pack"):
             evidence_pack = tool_result["evidence_pack"]
             updates["current_evidence_pack"] = evidence_pack
@@ -735,34 +761,69 @@ async def execute_agent_retrieve_context_tool(state: AgentOrchestratorState) -> 
         max_context_chars=10000,
         include_debug=True,
     )
-    retrieval_context = await state["runtime"].retriever.retrieve(retrieval_request)
+    context_result = await run_context_policy(
+        request=request,
+        retriever=state["runtime"].retriever,
+        task_type="multi_chapter_write",
+        query=retrieval_request.query,
+        request_id_suffix=f"loop-retrieval-{len(state.get('agent_loop_steps') or [])}",
+        max_context_chars=retrieval_request.max_context_chars,
+        limit=retrieval_request.limit,
+    )
+    retrieval_context = context_result.retrieval_context
     return {
         "tool_result": {
             "tool_name": "retrieve_context",
             "status": "success",
             "summary": "Retrieved context for agent loop.",
-            "retrieval_request": retrieval_request,
+            "retrieval_request": context_result.retrieval_request,
             "retrieval_context": retrieval_context,
+            "context_policy_result": context_result,
+            "evidence_pack_obj": context_result.evidence_pack,
+            "evidence_pack": context_result.evidence_pack.to_trace(),
             "warnings": retrieval_context.warnings,
         }
     }
 
 
-def execute_build_evidence_pack_tool(state: AgentOrchestratorState) -> dict[str, Any]:
+async def execute_build_evidence_pack_tool(state: AgentOrchestratorState) -> dict[str, Any]:
     tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
     chapter = tool_input.get("chapter") or {}
-    evidence_pack = build_evidence_pack(
-        request=state["request"],
-        chapter=chapter,
-        retrieval_context=state.get("current_retrieval_context") or state.get("retrieval_context"),
-        previous_summary=state.get("previous_chapter_summary") or "",
-    )
+    retrieval_context = state.get("current_retrieval_context") or state.get("retrieval_context")
+    evidence_pack = state.get("current_evidence_pack_obj") or state.get("evidence_pack")
+    context_result = None
+    if retrieval_context is None:
+        context_result = await run_context_policy(
+            request=state["request"],
+            retriever=state["runtime"].retriever,
+            task_type="multi_chapter_write",
+            query=str(chapter.get("user_prompt") or last_user_message(state["request"])),
+            target_scope=chapter,
+            chapter=chapter,
+            previous_summary=state.get("previous_chapter_summary") or "",
+            request_id_suffix=f"evidence-{state.get('current_chapter_index', 0)}",
+            max_context_chars=12000,
+        )
+        retrieval_context = context_result.retrieval_context
+        evidence_pack = context_result.evidence_pack
+    elif evidence_pack is None:
+        evidence_pack = build_evidence_pack(
+            request=state["request"],
+            chapter=chapter,
+            retrieval_context=retrieval_context,
+            previous_summary=state.get("previous_chapter_summary") or "",
+            task_type="multi_chapter_write",
+            target_scope=chapter,
+        )
     chapter_index = tool_input.get("chapter_index", state.get("current_chapter_index", 0))
     return {
         "tool_result": {
             "tool_name": "build_evidence_pack",
             "status": "partial_success" if evidence_pack.gaps else "success",
             "summary": "Built deterministic EvidencePack for multi-agent writing.",
+            "retrieval_context": retrieval_context,
+            "context_policy_result": context_result,
+            "evidence_pack_obj": evidence_pack,
             "evidence_pack": evidence_pack.to_trace(),
             "warnings": [gap.message for gap in evidence_pack.gaps],
             "chapter_run": {
@@ -778,12 +839,11 @@ def execute_build_evidence_pack_tool(state: AgentOrchestratorState) -> dict[str,
 async def execute_write_chapter_tool(state: AgentOrchestratorState) -> dict[str, Any]:
     tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
     chapter = tool_input.get("chapter") or {}
-    evidence_pack = build_evidence_pack(
-        request=state["request"],
-        chapter=chapter,
-        retrieval_context=state.get("current_retrieval_context") or state.get("retrieval_context"),
-        previous_summary=state.get("previous_chapter_summary") or "",
-    )
+    evidence_pack = state.get("current_evidence_pack_obj")
+    if evidence_pack is None:
+        evidence_result = await execute_build_evidence_pack_tool(state)
+        tool_result = evidence_result["tool_result"]
+        evidence_pack = tool_result["evidence_pack_obj"]
     draft, writer_run = await run_writer_agent(
         runtime=state["runtime"],
         request=state["request"],
@@ -820,12 +880,11 @@ async def execute_review_and_coordinate_tool(state: AgentOrchestratorState) -> d
     tool_input = (state.get("pending_tool_call") or {}).get("tool_input") or {}
     chapter = tool_input.get("chapter") or {}
     draft = state.get("current_chapter_draft") or {}
-    evidence_pack = build_evidence_pack(
-        request=state["request"],
-        chapter=chapter,
-        retrieval_context=state.get("current_retrieval_context") or state.get("retrieval_context"),
-        previous_summary=state.get("previous_chapter_summary") or "",
-    )
+    evidence_pack = state.get("current_evidence_pack_obj")
+    if evidence_pack is None:
+        evidence_result = await execute_build_evidence_pack_tool(state)
+        tool_result = evidence_result["tool_result"]
+        evidence_pack = tool_result["evidence_pack_obj"]
     reports = await run_parallel_reviewers(
         runtime=state["runtime"],
         request=state["request"],
@@ -1147,15 +1206,29 @@ def agent_chat_request_planner_node(state: AgentChatState) -> dict[str, Any]:
 
 async def agent_chat_retrieve_context_node(state: AgentChatState) -> dict[str, Any]:
     try:
-        retrieval_context = await state["runtime"].retriever.retrieve(state["retrieval_request"])
+        context_result = await run_context_policy(
+            request=state["request"],
+            retriever=state["runtime"].retriever,
+            task_type="general_agent_chat",
+            query=state["retrieval_request"].query,
+            request_id_suffix="retrieval",
+            max_context_chars=state["retrieval_request"].max_context_chars,
+            limit=state["retrieval_request"].limit,
+        )
+        retrieval_context = context_result.retrieval_context
     except Exception as exc:
         return {"error": exc}
-    return {"retrieval_context": retrieval_context}
+    return {
+        "retrieval_request": context_result.retrieval_request,
+        "retrieval_context": retrieval_context,
+        "context_policy_result": context_result,
+        "evidence_pack": context_result.evidence_pack,
+    }
 
 
 def agent_chat_prompt_builder_node(state: AgentChatState) -> dict[str, Any]:
     try:
-        return {"prompt": build_agent_messages(state["request"], state["retrieval_context"])}
+        return {"prompt": build_agent_messages(state["request"], state["retrieval_context"], state.get("evidence_pack"))}
     except Exception as exc:
         return {"error": exc}
 
@@ -1872,6 +1945,8 @@ def build_orchestrator_trace_payload(state: AgentOrchestratorState) -> dict[str,
     runtime = state["runtime"]
     retrieval_request = state.get("retrieval_request")
     retrieval_context = state.get("retrieval_context")
+    context_policy_result = state.get("context_policy_result")
+    evidence_pack = state.get("evidence_pack")
     plan = state.get("plan") or {}
     return {
         **workflow_trace_base(
@@ -1906,6 +1981,8 @@ def build_orchestrator_trace_payload(state: AgentOrchestratorState) -> dict[str,
         ),
         "retrieval_request": retrieval_request.model_dump() if retrieval_request else None,
         "retrieval_context": retrieval_context.model_dump() if retrieval_context else None,
+        "context_policy": context_policy_result.to_trace() if context_policy_result else None,
+        "evidence_pack": evidence_pack.to_trace() if evidence_pack else None,
         "agent_loop": {
             "task_plan": plan.get("task_plan"),
             "budget": state.get("budget_state"),
@@ -2090,6 +2167,8 @@ def build_agent_chat_trace_payload(state: AgentChatState) -> dict[str, Any]:
     runtime = state["runtime"]
     retrieval_context = state.get("retrieval_context")
     retrieval_request = state.get("retrieval_request")
+    context_policy_result = state.get("context_policy_result")
+    evidence_pack = state.get("evidence_pack")
     return {
         **workflow_trace_base(
             graph="AgentChatGraph",
@@ -2108,6 +2187,8 @@ def build_agent_chat_trace_payload(state: AgentChatState) -> dict[str, Any]:
         "route": state.get("route", "agent_chat"),
         "retrieval_request": retrieval_request.model_dump() if retrieval_request else None,
         "retrieval_context": retrieval_context.model_dump() if retrieval_context else None,
+        "context_policy": context_policy_result.to_trace() if context_policy_result else None,
+        "evidence_pack": evidence_pack.to_trace() if evidence_pack else None,
         "prompt": state.get("prompt", []),
     }
 

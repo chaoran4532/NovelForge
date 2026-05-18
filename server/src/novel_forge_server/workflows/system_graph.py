@@ -32,6 +32,8 @@ from novel_forge_server.workflows.agent_graph import (
     last_user_message,
 )
 from novel_forge_server.workflows.consistency_graph import build_consistency_check_graph
+from novel_forge_server.workflows.context_policy import ContextPolicyResult, run_context_policy
+from novel_forge_server.workflows.evidence_pack import EvidencePack
 from novel_forge_server.workflows.rewrite_graph import build_rewrite_state_graph
 from novel_forge_server.workflows.runtime import error_payload, load_json_object, route_on_error, workflow_trace_base
 from novel_forge_server.workflows.typing import WorkflowRuntime
@@ -44,6 +46,8 @@ class SystemState(TypedDict, total=False):
     planner_result: Any
     plan: dict[str, Any]
     retrieval_context: RetrieveContextResponse
+    context_policy_result: ContextPolicyResult
+    evidence_pack: EvidencePack
 
     gen_request: GenerationRequest
     gen_response: GenerationResponse
@@ -282,10 +286,24 @@ async def _system_retrieve_node(state: SystemState) -> dict[str, Any]:
         include_debug=True,
     )
     try:
-        retrieval_context = await state["runtime"].retriever.retrieve(retrieval_request)
+        task_type = _context_task_type(state.get("plan", {}).get("target_workflow"))
+        context_result = await run_context_policy(
+            request=request,
+            retriever=state["runtime"].retriever,
+            task_type=task_type,
+            query=retrieval_request.query,
+            request_id_suffix="orchestrator-retrieval",
+            max_context_chars=retrieval_request.max_context_chars,
+            limit=retrieval_request.limit,
+        )
+        retrieval_context = context_result.retrieval_context
     except Exception as exc:
         return {"error": exc}
-    return {"retrieval_context": retrieval_context}
+    return {
+        "retrieval_context": retrieval_context,
+        "context_policy_result": context_result,
+        "evidence_pack": context_result.evidence_pack,
+    }
 
 
 def _system_route_node(state: SystemState) -> dict[str, Any]:
@@ -421,6 +439,8 @@ def _system_save_trace_node(state: SystemState) -> dict[str, Any]:
             "warnings": state.get("plan", {}).get("warnings", []),
             "risk_gate": state.get("plan", {}).get("risk_gate"),
             "retrieval_context": state.get("retrieval_context").model_dump() if state.get("retrieval_context") else None,
+            "context_policy": state.get("context_policy_result").to_trace() if state.get("context_policy_result") else None,
+            "evidence_pack": state.get("evidence_pack").to_trace() if state.get("evidence_pack") else None,
             "executor": {
                 "trace_id": state.get("executor_trace_id"),
                 "trace": state.get("executor_trace"),
@@ -431,6 +451,18 @@ def _system_save_trace_node(state: SystemState) -> dict[str, Any]:
         trace_id=request.request_id,
     )
     return {"agent_response": state["agent_response"]}
+
+
+def _context_task_type(target_workflow: Any):
+    mapping = {
+        "general_agent_chat": "general_agent_chat",
+        "continue_current_file": "continue_current_file",
+        "planning_expand": "planning_expand",
+        "planning_reconcile": "planning_reconcile",
+        "consistency_check": "consistency_check",
+        "multi_chapter_write": "multi_chapter_write",
+    }
+    return mapping.get(str(target_workflow or ""), "general_agent_chat")
 
 
 def _system_error_node(state: SystemState) -> dict[str, Any]:

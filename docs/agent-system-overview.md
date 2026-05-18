@@ -20,7 +20,7 @@ graph TB
         intake["intake<br/>接收请求，规则优先识别明确意图"]
         planner["planner<br/>仅在歧义请求中用 LLM 抽取 task_plan"]
         risk_gate["risk gate<br/>根据 risk_level + 任务类型<br/>确定 required_reviewers"]
-        retrieve["retrieve<br/>HybridRetriever"]
+        retrieve["retrieve<br/>ContextPolicy<br/>EvidencePack"]
         route["route<br/>分发到受控子 Graph"]
     end
 
@@ -34,8 +34,9 @@ graph TB
     end
 
     subgraph Infrastructure["基础设施"]
+        policy["ContextPolicy<br/>HybridRetriever + summaries + KG signals<br/>EvidencePackBuilder"]
         hybrid["HybridRetriever<br/>Entity Linking + Planning + Graph<br/>+ FTS/BM25 + Vector"]
-        sqlite[("SQLite<br/>Entities / Chunks<br/>Planning Assets / Edges")]
+        sqlite[("SQLite<br/>Entities / Chunks<br/>Planning Assets / Edges<br/>Chapter Summaries")]
         chroma[("ChromaDB<br/>Vector Index")]
         trace[("Trace Store<br/>JSON traces")]
         provider["LLM Provider<br/>OpenAI-compatible API"]
@@ -58,11 +59,13 @@ graph TB
     route -->|"consistency_check"| consistency
     route -->|"rewrite"| rewrite
 
-    continue_w --> hybrid
-    planning --> hybrid
-    agent_chat --> hybrid
-    writing_orch --> hybrid
-    consistency --> hybrid
+    continue_w --> policy
+    planning --> policy
+    agent_chat --> policy
+    writing_orch --> policy
+    consistency --> policy
+    policy --> hybrid
+    policy --> sqlite
     hybrid --> sqlite
     hybrid --> chroma
 
@@ -93,12 +96,14 @@ intake → [planner?] → risk_gate → retrieve → route → 子 Graph → res
 | `intake` | 接收请求，规则优先识别 slash、多章节、跳章、缺少当前文件等明确场景；歧义请求才进入 planner |
 | `planner` | LLM 输出 `task_plan`（或兼容 `target_workflow`），只用于自然语言歧义和参数抽取 |
 | `risk_gate` | 非 LLM 节点，根据 risk_level + 任务类型补充 required_reviewers / write_mode |
-| `retrieve` | 调用 HybridRetriever 获取顶层 RAG 上下文 |
+| `retrieve` | 调用 ContextPolicy，复用 HybridRetriever，并打包 EvidencePack |
 | `route` | 将请求分发到 ContinueWritingGraph / PlanningWorkflowGraph / AgentChatGraph / RewriteGraph / ConsistencyCheckGraph；多章节写作过渡期委托 AgentOrchestratorGraph |
 | `response_builder` | 组装最终 AgentChatResponse |
 | `save_trace` | 持久化 trace |
 
 **primary_task**：`planning_expand` / `planning_reconcile` / `continue_current_file` / `general_agent_chat` / `multi_chapter_write` / `rewrite` / `consistency_check` / `clarify_or_unsupported`
+
+**ContextPolicy / EvidencePack**：所有消费 RAG / 规划上下文的子图都通过 ContextPolicy 请求上下文。第一版仍复用 HybridRetriever，但会把 retrieval context、章节 frontmatter summary、当前正文和现有 KG signals fan-in 到强 schema EvidencePack。Prompt 消费 EvidencePack 分区文本；主响应继续返回兼容 `retrieval_context`，完整 EvidencePack 写入 trace。
 
 **过渡期多章节写作**：`multi_chapter_write` 暂时委托现有 `AgentOrchestratorGraph`，保留逐章 `retrieve_context → build_evidence_pack → write_chapter → review_and_coordinate → patch_safety → build_file_action` 能力。后续 Phase 3 会统一为 `WritingGraph`。
 

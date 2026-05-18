@@ -1,6 +1,7 @@
 from typing import Any
 
 from .schemas import GenerationRequest, RetrieveContextResponse
+from .workflows.evidence_pack import EvidencePack
 
 
 SYSTEM_PROMPT = """你是 NovelForge 的本地写作助手，服务中文网文作者。
@@ -12,6 +13,7 @@ SYSTEM_PROMPT = """你是 NovelForge 的本地写作助手，服务中文网文�
 def build_continue_prompt(
     request: GenerationRequest,
     retrieval_context: RetrieveContextResponse | None = None,
+    evidence_pack: EvidencePack | None = None,
     request_plan: dict | None = None,
     planning_constraints: list[dict[str, Any]] | None = None,
     chapter_intent: dict[str, Any] | None = None,
@@ -19,7 +21,9 @@ def build_continue_prompt(
     rule_stack: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     user_prompt = request.user_prompt.strip() or "请基于当前上下文自然续写一小段。"
-    rag_context = retrieval_context.packed_context if retrieval_context and retrieval_context.packed_context else "(未检索到)"
+    rag_context = evidence_pack.to_prompt_text() if evidence_pack else (
+        retrieval_context.packed_context if retrieval_context and retrieval_context.packed_context else "(未检索到)"
+    )
     planning_assets = []
     top_hits = []
     if retrieval_context:
@@ -48,7 +52,7 @@ def build_continue_prompt(
 Request Planner：
 {request_plan_text or "(未提供)"}
 
-RAG / planning context：
+RAG / planning context / EvidencePack：
 {rag_context}
 
 当前写作约束：
@@ -74,6 +78,7 @@ Top Hits：
 - 优先服从当前 scene beat、场景列表和章节目标；再参考卷纲、世界观、人物弧光和情节线。
 - 如果作者要求与规划冲突，优先满足作者要求，但不要静默改写规划事实或把偏离包装成既定设定。
 - 使用 planning assets 和检索证据维持目标、人物动机、世界观约束和连续性。
+- 涉及事实、冲突或审校依据时优先使用 EvidencePack ref_id；hard 是事实依据，soft 谨慎参考，hint 只作线索。
 - 避免 AI 腔：少用抽象总结和报告式判断，少用“似乎/仿佛/某种意义上”等模糊套话，避免段落同长和连续同构句。
 - 不要总结，不要解释。
 - 不要主动添加过密的 [[双链]] 标注。

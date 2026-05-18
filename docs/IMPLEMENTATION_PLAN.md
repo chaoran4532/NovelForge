@@ -136,6 +136,7 @@ LangGraph Foundation：统一内部 runtime，并迁移 Agent Orchestrator、pla
 | `pass` / `warning` / `fail` 行为 | 已实现，fail 或非法 JSON 返回 `partial_success` 且禁用 auto apply |
 | trace 可审计 | 已实现，记录 LangGraph runner、request、retrieval、chapter runtime contract、writer、reviewer、patch、final response |
 | Obsidian_test 覆盖 | 已实现，测试同步样例库并断言 trace 中包含 planning evidence、Hybrid RAG context、AI 腔 findings 和 reviewer 结果 |
+| Obsidian_test 样例库 | 已扩展为较完整的《长夜》小说样例，包含项目主页、世界观、人物、势力、地点、情节线、1-4 章规划与正文摘要；FTS / vector 测试不再假设一文件只产生一个 chunk |
 
 ## 步骤 9 验收对照
 
@@ -194,7 +195,7 @@ LangGraph Foundation：统一内部 runtime，并迁移 Agent Orchestrator、pla
 | --- | --- | --- |
 | Phase 0 | 架构决策文档基线 | 已启动，本文件、系统概览和架构原典记录本轮 ADR |
 | Phase 1 | `SystemGraph` 接管 `/agent/chat`，规则优先路由 + risk_gate | 已完成第一版，复用现有子图，多章节写作委托 `AgentOrchestratorGraph` |
-| Phase 2 | ContextPolicy + 强 schema EvidencePack，检索 fan-out / fan-in | 待实现 |
+| Phase 2 | ContextPolicy + 强 schema EvidencePack，检索 fan-out / fan-in | 已完成第一版：复用 HybridRetriever，补充 chapter_summaries 和 KG signals，prompt 消费 EvidencePack，响应保持兼容 |
 | Phase 3 | 统一 `WritingGraph`，单章/多章节共用写作流程 | 待实现 |
 | Phase 4 | Reviewer 分层：写作内审 + 独立深度审校 | 待实现 |
 | Phase 5 | KG v1：confirmed structured memory + proposal 驱动写入 | 待实现 |
@@ -224,9 +225,9 @@ LangGraph Foundation：统一内部 runtime，并迁移 Agent Orchestrator、pla
 
 ## 下一阶段优先级
 
-1. Phase 2：ContextPolicy + 强 schema EvidencePack，先复用现有 HybridRetriever，再拆分并行 retriever。
-2. Phase 3：统一 `WritingGraph`，把当前章节续写和多章节写作合并到同一写作图。
-3. Auto Linker、facts 时间线、KG proposal 和完整 Consistency Reviewer。
+1. Phase 3：统一 `WritingGraph`，把当前章节续写和多章节写作合并到同一写作图。
+2. Auto Linker、facts 时间线、KG proposal 和完整 Consistency Reviewer。
+3. 拆分真实并行 retriever fan-out，并让开发模式 trace 展示各路召回预算。
 
 ## 验证记录
 
@@ -238,6 +239,7 @@ cd plugin && npm run build
 ```
 
 结果：
+`cd server && uv run pytest` 最近一次通过：84 collected，83 passed，1 skipped。
 
 - 后端测试：`76 passed, 1 skipped`。
 - 插件构建：TypeScript 检查和 esbuild production build 成功。

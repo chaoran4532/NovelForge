@@ -13,6 +13,8 @@ from novel_forge_server.schemas import (
     TokenUsage,
 )
 
+from .context_policy import ContextPolicyResult, run_context_policy
+from .evidence_pack import EvidencePack
 from .runtime import error_payload, load_json_object, route_on_error, workflow_trace_base
 from .typing import WorkflowRuntime
 
@@ -62,6 +64,8 @@ class ConsistencyCheckState(TypedDict, total=False):
     runtime: WorkflowRuntime
     retrieval_request: RetrieveContextRequest
     retrieval_context: RetrieveContextResponse
+    context_policy_result: ContextPolicyResult
+    evidence_pack: EvidencePack
     prompt: list[dict[str, str]]
     provider_result: Any
     response: ConsistencyCheckResponse
@@ -125,17 +129,31 @@ async def consistency_retrieve_context_node(state: ConsistencyCheckState) -> dic
         include_debug=True,
     )
     try:
-        retrieval_context = await state["runtime"].retriever.retrieve(retrieval_request)
+        context_result = await run_context_policy(
+            request=request,
+            retriever=state["runtime"].retriever,
+            task_type="consistency_check",
+            query=retrieval_request.query,
+            request_id_suffix="consistency-retrieval",
+            max_context_chars=retrieval_request.max_context_chars,
+            limit=retrieval_request.limit,
+        )
+        retrieval_context = context_result.retrieval_context
     except Exception as exc:
         return {"retrieval_request": retrieval_request, "error": exc}
-    return {"retrieval_request": retrieval_request, "retrieval_context": retrieval_context}
+    return {
+        "retrieval_request": context_result.retrieval_request,
+        "retrieval_context": retrieval_context,
+        "context_policy_result": context_result,
+        "evidence_pack": context_result.evidence_pack,
+    }
 
 
 def consistency_prompt_builder_node(state: ConsistencyCheckState) -> dict[str, Any]:
     request = state["request"]
     retrieval_context = state["retrieval_context"]
     try:
-        prompt = build_consistency_prompt(request, retrieval_context)
+        prompt = build_consistency_prompt(request, retrieval_context, state.get("evidence_pack"))
     except Exception as exc:
         return {"error": exc}
     return {"prompt": prompt}
@@ -181,6 +199,8 @@ def consistency_save_trace_node(state: ConsistencyCheckState) -> dict[str, Any]:
                 workflow="consistency_check",
             ),
             "retrieval_context": state["retrieval_context"].model_dump(),
+            "context_policy": state["context_policy_result"].to_trace() if state.get("context_policy_result") else None,
+            "evidence_pack": state["evidence_pack"].to_trace() if state.get("evidence_pack") else None,
             "prompt": state.get("prompt", []),
             "response": state["response"].model_dump(),
         },
@@ -221,6 +241,7 @@ def consistency_error_response_node(state: ConsistencyCheckState) -> dict[str, A
 def build_consistency_prompt(
     request: ConsistencyCheckRequest,
     retrieval_context: RetrieveContextResponse,
+    evidence_pack: EvidencePack | None = None,
 ) -> list[dict[str, str]]:
     scope_label = {"selection": "选区", "paragraph": "段落", "chapter": "章节"}.get(request.scope, "段落")
     content = f"""检查以下{scope_label}文本与已有设定是否存在事实冲突。
@@ -232,12 +253,13 @@ def build_consistency_prompt(
 {request.text}
 --- end text to check
 
-RAG / planning context：
-{retrieval_context.packed_context or "(未检索到上下文)"}
+RAG / planning context / EvidencePack：
+{evidence_pack.to_prompt_text() if evidence_pack else retrieval_context.packed_context or "(未检索到上下文)"}
 
 输出要求：
 - 只返回 JSON。
-- 逐一列出确认的冲突，每条必须引用 evidence_refs。
+- 逐一列出确认的冲突，每条必须引用 EvidencePack ref_id 作为 evidence_refs。
+- hard 可作为事实依据；soft 需要谨慎核对；hint 只作为召回线索，不能单独构成 confirmed 冲突。
 - 如果没有冲突，返回空 conflicts 列表。
 - 对于文本补充的新信息（不与现有设定矛盾），可以返回 new_fact 或 new_relation proposal_suggestions，但不标记为冲突。"""
     return [

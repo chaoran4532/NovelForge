@@ -31,8 +31,38 @@ def test_schema_init_is_repeatable(tmp_path):
         fts_row = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts'"
         ).fetchone()
-    assert row[0] == "4"
+    assert row[0] == "5"
     assert fts_row[0] == "chunks_fts"
+
+
+def test_chapter_summary_index_is_derived_from_frontmatter(tmp_path):
+    store = SQLiteIndexStore(tmp_path / "index.sqlite")
+    content = """---
+nf_type: "draft_chunk"
+project: "长夜"
+volume: "第01卷"
+chapter: "001"
+summary: "沈照拿到玄铁令并看见秘火照出旧伤。"
+---
+
+# 第001章
+
+沈照握住玄铁令。
+"""
+
+    store.apply(make_request(content, "summary-1"))
+
+    summaries = store.retrieve_chapter_summaries(
+        query="玄铁令 秘火",
+        current_file="小说设定/作品设定主页.md",
+        project_name="长夜",
+        volume_no=1,
+        chapter_no=1,
+    )
+
+    assert summaries
+    assert summaries[0].summary == "沈照拿到玄铁令并看见秘火照出旧伤。"
+    assert summaries[0].chapter_no == 1
 
 
 def test_apply_is_idempotent_for_unchanged_file(tmp_path):

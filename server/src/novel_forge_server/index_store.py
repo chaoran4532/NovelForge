@@ -23,7 +23,7 @@ from .schemas import (
 )
 
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 
 
 @dataclass
@@ -47,6 +47,19 @@ class PlanningAssetRow:
     scene_no: int | None
     beat_no: int | None
     summary: str | None
+    metadata_json: str | None
+
+
+@dataclass
+class ChapterSummaryRow:
+    id: int
+    file_id: int
+    file_path: str
+    title: str
+    project_name: str | None
+    volume_no: int | None
+    chapter_no: int | None
+    summary: str
     metadata_json: str | None
 
 
@@ -141,6 +154,7 @@ class SQLiteIndexStore:
                 entity_ids = self._upsert_entities(conn, indexed, file_id)
                 self._insert_mentions(conn, indexed, chunk_ids, entity_ids)
                 self._insert_planning_asset(conn, file_id, indexed)
+                self._insert_chapter_summary(conn, file_id, indexed)
                 fts_chunks_indexed += self._insert_chunks_fts(conn, file_id, indexed, chunk_ids)
 
                 files_upserted += 1
@@ -264,6 +278,137 @@ class SQLiteIndexStore:
                 warnings=warnings,
                 trace_id=request.request_id,
             )
+
+    def retrieve_chapter_summaries(
+        self,
+        *,
+        query: str = "",
+        current_file: str | None = None,
+        project_name: str | None = None,
+        volume_no: int | None = None,
+        chapter_no: int | None = None,
+        limit: int = 12,
+    ) -> list[ChapterSummaryRow]:
+        self.ensure_schema()
+        clauses = ["f.is_deleted = 0"]
+        params: list[object] = []
+        if project_name:
+            clauses.append("(cs.project_name = ? OR cs.project_name IS NULL)")
+            params.append(project_name)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    cs.id,
+                    cs.file_id,
+                    f.path AS file_path,
+                    cs.title,
+                    cs.project_name,
+                    cs.volume_no,
+                    cs.chapter_no,
+                    cs.summary,
+                    cs.metadata_json
+                FROM chapter_summaries cs
+                JOIN files f ON f.id = cs.file_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY cs.id DESC
+                LIMIT 200
+                """,
+                params,
+            ).fetchall()
+        terms = important_summary_terms(query)
+        current_path = (current_file or "").replace("\\", "/")
+        scored: list[tuple[float, ChapterSummaryRow]] = []
+        for row in rows:
+            item = ChapterSummaryRow(
+                id=int(row["id"]),
+                file_id=int(row["file_id"]),
+                file_path=row["file_path"],
+                title=row["title"],
+                project_name=row["project_name"],
+                volume_no=row["volume_no"],
+                chapter_no=row["chapter_no"],
+                summary=row["summary"],
+                metadata_json=row["metadata_json"],
+            )
+            score = 0.0
+            haystack = f"{item.title} {item.summary} {item.file_path}"
+            score += sum(1.0 for term in terms if term and term in haystack)
+            if current_path and item.file_path == current_path:
+                score += 2.0
+            if volume_no is not None and item.volume_no == volume_no:
+                score += 1.0
+            if chapter_no is not None and item.chapter_no is not None:
+                distance = abs(item.chapter_no - chapter_no)
+                score += max(0.0, 2.0 - min(distance, 4) * 0.4)
+            scored.append((score, item))
+        scored.sort(key=lambda pair: (-pair[0], pair[1].file_path, pair[1].id))
+        return [item for _, item in scored[:limit]]
+
+    def retrieve_kg_signals(
+        self,
+        *,
+        query: str = "",
+        current_file: str | None = None,
+        limit: int = 12,
+    ) -> list[dict[str, object]]:
+        self.ensure_schema()
+        text = f"{query} {current_file or ''}"
+        signals: list[dict[str, object]] = []
+        with self._connect() as conn:
+            if text.strip():
+                rows = conn.execute(
+                    """
+                    SELECT e.id, e.canonical_name, e.entity_type, COUNT(m.id) AS mention_count
+                    FROM entities e
+                    LEFT JOIN mentions m ON m.entity_id = e.id
+                    GROUP BY e.id
+                    ORDER BY LENGTH(e.canonical_name) DESC, e.canonical_name
+                    """
+                ).fetchall()
+                for row in rows:
+                    name = str(row["canonical_name"])
+                    if len(name) < 2 or name not in text:
+                        continue
+                    signals.append(
+                        {
+                            "kind": "entity",
+                            "entity_id": int(row["id"]),
+                            "name": name,
+                            "entity_type": row["entity_type"] or "unknown",
+                            "mention_count": int(row["mention_count"] or 0),
+                            "reason": "query_entity_match",
+                        }
+                    )
+                    if len(signals) >= limit:
+                        return signals
+            edge_rows = conn.execute(
+                """
+                SELECT pe.id, pe.relation_type, pe.source_type, pe.weight, pe.confidence,
+                       source.title AS source_title, target.title AS target_title
+                FROM planning_edges pe
+                LEFT JOIN planning_assets source ON source.id = pe.source_asset_id
+                LEFT JOIN planning_assets target ON target.id = pe.target_asset_id
+                ORDER BY pe.weight DESC, pe.confidence DESC, pe.id
+                LIMIT ?
+                """,
+                (max(0, limit - len(signals)),),
+            ).fetchall()
+        signals.extend(
+            {
+                "kind": "planning_edge",
+                "edge_id": int(row["id"]),
+                "relation_type": row["relation_type"],
+                "source_type": row["source_type"],
+                "source_title": row["source_title"],
+                "target_title": row["target_title"],
+                "weight": row["weight"],
+                "confidence": row["confidence"],
+                "reason": "planning_graph_edge",
+            }
+            for row in edge_rows
+        )
+        return signals[:limit]
 
     def search_fts(self, request: FTSSearchRequest) -> FTSSearchResponse:
         self.ensure_schema()
@@ -425,6 +570,21 @@ class SQLiteIndexStore:
                     FOREIGN KEY(file_id) REFERENCES files(id)
                 );
 
+                CREATE TABLE IF NOT EXISTS chapter_summaries (
+                    id INTEGER PRIMARY KEY,
+                    file_id INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    project_name TEXT,
+                    volume_no INTEGER,
+                    chapter_no INTEGER,
+                    summary TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    metadata_json TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    FOREIGN KEY(file_id) REFERENCES files(id)
+                );
+
                 CREATE TABLE IF NOT EXISTS planning_edges (
                     id INTEGER PRIMARY KEY,
                     source_asset_id INTEGER,
@@ -473,6 +633,8 @@ class SQLiteIndexStore:
                 CREATE INDEX IF NOT EXISTS idx_mentions_entity_id ON mentions(entity_id);
                 CREATE INDEX IF NOT EXISTS idx_planning_assets_file_id ON planning_assets(file_id);
                 CREATE INDEX IF NOT EXISTS idx_planning_assets_type ON planning_assets(asset_type);
+                CREATE INDEX IF NOT EXISTS idx_chapter_summaries_file_id ON chapter_summaries(file_id);
+                CREATE INDEX IF NOT EXISTS idx_chapter_summaries_chapter ON chapter_summaries(project_name, volume_no, chapter_no);
                 CREATE INDEX IF NOT EXISTS idx_planning_edges_source_asset_id ON planning_edges(source_asset_id);
                 CREATE INDEX IF NOT EXISTS idx_planning_edges_target_asset_id ON planning_edges(target_asset_id);
                 CREATE INDEX IF NOT EXISTS idx_planning_edges_target_entity_id ON planning_edges(target_entity_id);
@@ -569,6 +731,7 @@ class SQLiteIndexStore:
                 [*asset_ids, *asset_ids],
             )
         conn.execute("DELETE FROM planning_assets WHERE file_id = ?", (file_id,))
+        conn.execute("DELETE FROM chapter_summaries WHERE file_id = ?", (file_id,))
         conn.execute("DELETE FROM chunks WHERE file_id = ?", (file_id,))
 
     def _insert_chunks(self, conn: sqlite3.Connection, file_id: int, indexed: IndexedMarkdown) -> list[int]:
@@ -690,6 +853,33 @@ class SQLiteIndexStore:
                 asset.summary,
                 asset.content_hash,
                 asset.metadata_json,
+                now,
+                now,
+            ),
+        )
+
+    def _insert_chapter_summary(self, conn: sqlite3.Connection, file_id: int, indexed: IndexedMarkdown) -> None:
+        summary = indexed.chapter_summary
+        if summary is None:
+            return
+        now = utc_now()
+        conn.execute(
+            """
+            INSERT INTO chapter_summaries(
+                file_id, title, project_name, volume_no, chapter_no, summary,
+                content_hash, metadata_json, created_at, updated_at
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                file_id,
+                summary.title,
+                summary.project_name,
+                summary.volume_no,
+                summary.chapter_no,
+                summary.summary,
+                summary.content_hash,
+                summary.metadata_json,
                 now,
                 now,
             ),
@@ -1170,6 +1360,26 @@ def entity_names_for_chunk(indexed: IndexedMarkdown, chunk_index: int) -> str:
                 seen.add(value)
                 names.append(value)
     return "\n".join(names)
+
+
+def important_summary_terms(query: str) -> list[str]:
+    terms: list[str] = []
+    seen: set[str] = set()
+    for match in CJK_SEQUENCE_RE.finditer(query):
+        sequence = match.group(0)
+        candidates = [sequence] if len(sequence) <= 4 else [
+            sequence[index : index + 2] for index in range(0, len(sequence) - 1)
+        ]
+        for term in candidates:
+            if len(term) >= 2 and term not in seen:
+                seen.add(term)
+                terms.append(term)
+    for match in WORD_RE.finditer(query):
+        term = match.group(0)
+        if len(term) >= 2 and term not in seen:
+            seen.add(term)
+            terms.append(term)
+    return terms[:24]
 
 
 def cjk_ngram_text(text: str) -> str:
